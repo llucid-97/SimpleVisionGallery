@@ -351,6 +351,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         if request?.owner == owner { close() }
     }
 
+    func cancelAndWait(owner: UUID) async {
+        let activeWork = (statusOwner == owner || request?.owner == owner) ? work : nil
+        cancel(owner: owner)
+        await activeWork?.value
+        if request?.owner == owner { await beginDismissal()?.value }
+    }
+
     private func beginDismissal() -> Task<Void, Never>? {
         if let dismissalTask { return dismissalTask }
         guard let request, state?.token == request.token else { return nil }

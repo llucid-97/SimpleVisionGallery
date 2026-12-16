@@ -476,6 +476,11 @@ private struct GalleryViewerPane: View {
         .task(id: loadKey) {
             let requestedKey = loadKey
             loadedKey = nil
+            if !experimentalSharpViewerEnabled {
+                clearSharpComparison()
+                await sharp.cancelAndWait(owner: session.id)
+                guard !Task.isCancelled, requestedKey == loadKey else { return }
+            }
             media.setSpatialImagePrefetch(!experimentalSharpViewerEnabled)
             media.prefetch(items: prefetchAssets, excludingCurrent: session.currentItem,
                 preserving: session.currentItem)
@@ -986,7 +991,7 @@ private struct GallerySharpControlBar: View {
                         ForEach([Float(0.5), 1, 1.5, 2], id: \.self) { preset in
                             Button(scaleTitle(preset)) { setScale(preset) }
                         }
-                        Button("Reset") { setScale(1) }
+                        Button("Reset") { resetPlacement() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
@@ -1009,6 +1014,13 @@ private struct GallerySharpControlBar: View {
             .disabled(distance <= -0.25)
             .hoverEffect(.highlight)
             .accessibilityIdentifier("gallery-sharp-closer")
+
+            Text(distanceTitle(distance))
+                .font(.callout.monospacedDigit())
+                .frame(minWidth: 56, minHeight: 44)
+                .accessibilityLabel("Distance offset")
+                .accessibilityValue(distanceTitle(distance))
+                .accessibilityIdentifier("gallery-sharp-distance")
 
             Button {
                 adjustDistance(by: 0.25)
@@ -1059,6 +1071,12 @@ private struct GallerySharpControlBar: View {
         "\(value.formatted(.number.precision(.fractionLength(1...2))))×"
     }
 
+    private func distanceTitle(_ value: Float) -> String {
+        let rounded = (value * 100).rounded() / 100
+        let sign = rounded > 0 ? "+" : ""
+        return "\(sign)\(rounded.formatted(.number.precision(.fractionLength(1...2))))m"
+    }
+
     private func setScale(_ value: Float) {
         placement.scaleMultiplier = value
         scale = placement.scaleMultiplier
@@ -1066,6 +1084,12 @@ private struct GallerySharpControlBar: View {
 
     private func adjustDistance(by amount: Float) {
         placement.distanceOffsetMeters += amount
+        distance = placement.distanceOffsetMeters
+    }
+
+    private func resetPlacement() {
+        placement.reset()
+        scale = placement.scaleMultiplier
         distance = placement.distanceOffsetMeters
     }
 }
