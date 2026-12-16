@@ -546,6 +546,7 @@ nonisolated public final class ERP180GaussianSpool {
     public func finish(toPLYURL plyURL: URL, sourceImage: String, mode: ERP180OwnershipMode = .feathered,
                        maxSplats: Int? = nil) throws -> ERP180MergeDiagnostics {
         try ensureComplete()
+        defer { try? FileManager.default.removeItem(at: directory) }
         let scales=ERP180GaussianMerger.solveScales(maps)
         let aligned=ERP180GaussianMerger.alignedDepthMaps(maps,scales:scales.scales)
         var rejected=(invalid:passOneRejections.invalid,geometry:passOneRejections.geometry,ownership:0,alpha:0,back:passOneRejections.back,crop:passOneRejections.crop,seam:0), retained=Array(repeating:0,count:7)

@@ -24,6 +24,7 @@ struct GalleryViewerPreferences { static let globalPrefetchItemBudget=20 }
 @MainActor final class GallerySceneCache {
  enum GalleryVideoPrerollOutcome: Equatable { case scheduled, alreadyPrepared, slotUnavailable }
  static let shared=GallerySceneCache(); var prefetchOwnerCount=1; var vaultVideoSlotAvailable=true; var videoPrerollSlotAvailable=true; var retained:Set<String>=[]
+ var isPrefetchPausedForSharp=false
  var demands:[UUID:[String]] = [:]
  static func key(for item:GalleryMediaItem)->String {item.localIdentifier}
  func updatePrefetchDemand(owner:UUID,orderedKeys:[String]) { if orderedKeys.isEmpty { demands.removeValue(forKey:owner) } else { demands[owner]=orderedKeys }; retained.formIntersection(orderedKeys) }
