@@ -1,0 +1,240 @@
+import CoreGraphics
+import Foundation
+import simd
+
+/// Metadata supplied by the caller; the pipeline never invents model provenance.
+struct ERP180ModelMetadata: Sendable {
+    var modelHash: String?
+    var sharpRevision: String?
+    var coreMLVersion: String?
+    var precision: String?
+    var focalInputRoute: String
+
+    init(modelHash: String? = nil, sharpRevision: String? = nil,
+         coreMLVersion: String? = nil, precision: String? = nil,
+         focalInputRoute: String) {
+        self.modelHash = modelHash
+        self.sharpRevision = sharpRevision
+        self.coreMLVersion = coreMLVersion
+        self.precision = precision
+        self.focalInputRoute = focalInputRoute
+    }
+}
+
+struct ERP180PipelineResult: Sendable {
+    let plyURL: URL
+    let cameraURL: URL
+    let manifestURL: URL
+    let diagnostics: ERP180MergeDiagnostics
+}
+
+enum ERP180PipelineError: Error, LocalizedError {
+    case outputAlreadyExists(URL)
+
+    var errorDescription: String? {
+        switch self {
+        case let .outputAlreadyExists(url): return "ERP180 output already exists: \(url.path)"
+        }
+    }
+}
+
+nonisolated enum ERP180Pipeline {
+    /// Inference receives the crop plus explicit focal length in pixels (768.0).
+    /// The closure must return canonical local metric Gaussians in the PLY field
+    /// convention; it must not return raw decoder tensors or unproject twice.
+    typealias Inference = (CGImage, Float) async throws -> [ERP180LocalGaussian]
+
+    /// Runs seven serial model calls, spools each crop immediately, solves scale,
+    /// and streams the merged output to a staged PLY before publishing the files.
+    static func generate(
+        erp: CGImage,
+        inputURL: URL,
+        plyURL: URL,
+        model: ERP180ModelMetadata,
+        mode: ERP180OwnershipMode = .feathered,
+        maxSplats: Int? = nil,
+        inferenceDidFinish: () async -> Void = {},
+        inference: Inference
+    ) async throws -> ERP180PipelineResult {
+        let fileManager = FileManager.default
+        let outputDirectory = plyURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let cameraURL = plyURL.deletingPathExtension().appendingPathExtension("camera.json")
+        let manifestURL = plyURL.deletingPathExtension().appendingPathExtension("manifest.json")
+        for url in [plyURL, cameraURL, manifestURL] where fileManager.fileExists(atPath: url.path) {
+            throw ERP180PipelineError.outputAlreadyExists(url)
+        }
+
+        let token = UUID().uuidString
+        let stagingDirectory = outputDirectory
+            .appendingPathComponent(".erp180-stage-\(token)", isDirectory: true)
+        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        try Data().write(to: stagingDirectory.appendingPathComponent(".delete"))
+        let stagedPLY = stagingDirectory.appendingPathComponent(plyURL.lastPathComponent)
+        let stagedCamera = stagedPLY.deletingPathExtension().appendingPathExtension("camera.json")
+        let stagedManifest = stagedPLY.deletingPathExtension().appendingPathExtension("manifest.json")
+        defer {
+            try? fileManager.removeItem(at: stagingDirectory)
+        }
+
+        let wholeStart = ProcessInfo.processInfo.systemUptime
+        let prepareStart = wholeStart
+        let prepared = try ERP180PreparedImage.prepare(erp)
+        let prepareSeconds = ProcessInfo.processInfo.systemUptime - prepareStart
+        let spool = try ERP180GaussianSpool(in: stagingDirectory)
+        var resampleSeconds = 0.0
+        var inferenceSeconds = Array(repeating: 0.0, count: 7)
+        var inputCounts = Array(repeating: 0, count: 7)
+        var validCropPixels = Array(repeating: 0, count: 7)
+
+        do {
+            defer { await inferenceDidFinish() }
+            for view in ERP180Rig.defaultSevenView {
+                try Task.checkCancellation()
+                let resampleStart = ProcessInfo.processInfo.systemUptime
+                let crop = try ERP180CropResampler.resample(prepared: prepared, view: view, includeValidityMask: true)
+                resampleSeconds += ProcessInfo.processInfo.systemUptime - resampleStart
+                validCropPixels[view.index] = crop.validityMask?.reduce(into: 0) { count, valid in
+                    if valid != 0 { count += 1 }
+                } ?? 0
+
+                let inferenceStart = ProcessInfo.processInfo.systemUptime
+                let local = try await inference(crop.image, Float(ERP180Spec.focalLengthPx))
+                inferenceSeconds[view.index] = ProcessInfo.processInfo.systemUptime - inferenceStart
+                inputCounts[view.index] = local.count
+                try Task.checkCancellation()
+                try spool.append(cropID: view.index, records: local)
+            }
+        }
+
+        try Task.checkCancellation()
+        let mergeStart = ProcessInfo.processInfo.systemUptime
+        let inputName = relativeSourcePath(inputURL, relativeTo: outputDirectory)
+        let diagnostics = try spool.finish(toPLYURL: stagedPLY, sourceImage: inputName,
+                                           mode: mode, maxSplats: maxSplats)
+        let mergeSeconds = ProcessInfo.processInfo.systemUptime - mergeStart
+        guard diagnostics.retainedCounts.reduce(0, +) > 0 else {
+            throw ERP180MergeError.noValidOutput
+        }
+
+        let totalSeconds = ProcessInfo.processInfo.systemUptime - wholeStart
+        let manifest = makeManifest(
+            erp: erp, inputURL: inputURL, inputName: inputName, model: model,
+            diagnostics: diagnostics, mode: mode, maxSplats: maxSplats,
+            inputCounts: inputCounts, validCropPixels: validCropPixels,
+            timings: ["prepareSRGBSeconds": prepareSeconds,
+                      "resamplingSeconds": resampleSeconds,
+                      "inferenceSecondsByCrop": inferenceSeconds,
+                      "mergeAndWriteSeconds": mergeSeconds,
+                      "totalSeconds": totalSeconds]
+        )
+        let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+        try json.write(to: stagedManifest, options: .atomic)
+        try Task.checkCancellation()
+
+        // All artifacts are complete before any final path becomes visible.
+        var published: [URL] = []
+        do {
+            try fileManager.moveItem(at: stagedPLY, to: plyURL)
+            published.append(plyURL)
+            try fileManager.moveItem(at: stagedCamera, to: cameraURL)
+            published.append(cameraURL)
+            try fileManager.moveItem(at: stagedManifest, to: manifestURL)
+            published.append(manifestURL)
+        } catch {
+            // Never remove a path that another concurrent invocation created.
+            for url in published { try? fileManager.removeItem(at: url) }
+            throw error
+        }
+        return ERP180PipelineResult(plyURL: plyURL, cameraURL: cameraURL,
+                                    manifestURL: manifestURL, diagnostics: diagnostics)
+    }
+
+    private static func relativeSourcePath(_ source: URL, relativeTo directory: URL) -> String {
+        let sourceParts = source.standardizedFileURL.pathComponents
+        let baseParts = directory.standardizedFileURL.pathComponents
+        var shared = 0
+        while shared < min(sourceParts.count, baseParts.count), sourceParts[shared] == baseParts[shared] {
+            shared += 1
+        }
+        let upward = Array(repeating: "..", count: baseParts.count - shared)
+        return (upward + sourceParts.dropFirst(shared)).joined(separator: "/")
+    }
+
+    private static func makeManifest(
+        erp: CGImage, inputURL: URL, inputName: String, model: ERP180ModelMetadata,
+        diagnostics: ERP180MergeDiagnostics, mode: ERP180OwnershipMode,
+        maxSplats: Int?, inputCounts: [Int], validCropPixels: [Int], timings: [String: Any]
+    ) -> [String: Any] {
+        let rig: [[String: Any]] = ERP180Rig.defaultSevenView.map { view in
+            ["crop": view.index, "yawRadians": view.yawRadians,
+             "pitchRadians": view.pitchRadians,
+             "forward": [view.forward.x, view.forward.y, view.forward.z],
+             "rotationColumns": [
+                [view.rotation.columns.0.x, view.rotation.columns.0.y, view.rotation.columns.0.z],
+                [view.rotation.columns.1.x, view.rotation.columns.1.y, view.rotation.columns.1.z],
+                [view.rotation.columns.2.x, view.rotation.columns.2.y, view.rotation.columns.2.z]
+             ],
+             "quaternionWXYZ": [view.quaternion.real, view.quaternion.imag.x,
+                                view.quaternion.imag.y, view.quaternion.imag.z]]
+        }
+        let scales = diagnostics.scales
+        let scaleInfo: [String: Any] = [
+            "factors": scales.scales,
+            "logScales": scales.logScales,
+            "unclampedLogScales": scales.unclampedLogScales,
+            "clamped": scales.clamped,
+            "componentIDs": scales.componentIDs,
+            "components": scales.components.map { component in
+                ["id": component.id, "anchor": component.anchor, "members": component.members,
+                 "unanchored": component.unanchored, "solveFailed": component.solveFailed,
+                 "inconsistent": component.inconsistent,
+                 "weightedRMS": component.weightedRMS.map { $0 as Any } ?? NSNull()]
+            },
+            "edges": scales.edges.map { edge in
+                ["i": edge.i, "j": edge.j, "sharedBins": edge.sharedBins,
+                 "delta": edge.delta, "iqr": edge.iqr, "weight": edge.weight]
+            }
+        ]
+        return [
+            "specVersion": 1,
+            "input": ["path": inputURL.path, "relativePath": inputName,
+                      "width": erp.width, "height": erp.height],
+            "crop": ["size": ERP180Spec.cropSize, "fovRadians": ERP180Spec.fovRadians,
+                     "focalLengthPx": ERP180Spec.focalLengthPx,
+                     "disparityFactor": Double(ERP180Spec.focalLengthPx) / Double(ERP180Spec.cropSize),
+                     "principalPoint": ERP180Spec.principalPoint,
+                     "binCountPhi": ERP180Spec.binCountPhi,
+                     "binCountTheta": ERP180Spec.binCountTheta],
+            "rig": rig,
+            "model": ["checkpointHash": model.modelHash.map { $0 as Any } ?? NSNull(),
+                      "sharpRevision": model.sharpRevision.map { $0 as Any } ?? NSNull(),
+                      "coreMLVersion": model.coreMLVersion.map { $0 as Any } ?? NSNull(),
+                      "precision": model.precision.map { $0 as Any } ?? NSNull(),
+                      "focalInputRoute": model.focalInputRoute,
+                      "localGaussianBoundary": "metric OpenCV; colors/opacity/scales encoded as ERP180LocalGaussian"],
+            "stageTimings": timings,
+            "ownershipMode": mode == .hard ? "hard" : "feathered",
+            "budget": ["policy": maxSplats.map { $0 > 0 ? "global_top_pre_feather_alpha_then_crop_vertex" : "uncapped_reference" }
+                ?? "uncapped_reference",
+                       "maxSplats": maxSplats.map { $0 as Any } ?? NSNull(),
+                       "inputCounts": inputCounts,
+                       "validatedCounts": diagnostics.validatedCounts,
+                       "validCropPixels": validCropPixels,
+                       "retainedCounts": diagnostics.retainedCounts,
+                       "preBudgetCount": diagnostics.preBudgetCount,
+                       "postBudgetCount": diagnostics.postBudgetCount,
+                       "budgetPruned": diagnostics.budgetPruned,
+                       "retainedTotal": diagnostics.retainedCounts.reduce(0, +)],
+            "rejections": ["invalid": diagnostics.rejectedInvalid,
+                           "geometry": diagnostics.rejectedGeometry,
+                           "ownership": diagnostics.rejectedOwnership,
+                           "backHemisphere": diagnostics.rejectedBackHemisphere,
+                           "sourceCrop": diagnostics.rejectedSourceCrop,
+                           "seamConflictFallbacks": diagnostics.seamConflictFallbacks,
+                           "alpha": diagnostics.rejectedAlpha],
+            "scaleDiagnostics": scaleInfo,
+            "metricScale": true
+        ]
+    }
+}

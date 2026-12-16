@@ -72,6 +72,9 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | Preparing → foreground promotion → rapid next/cancel | Join wanted work; cancel only work with no consumers; foreground is not starved. |
 | One window → two windows → close/background/resume either | Shared request remains live for remaining consumers; fair budgets recover; resumed demand runs. |
 | Show/dismiss More, Move or Settings; toggle Original/Scene | Covering a surface does not kill preparation; scene/original identity stays correct. |
+| Experimental SHARP off → on → off | Original photos and video preloading while on. Turning it off restores the prior Apple Spatial Scene preference and lookahead. |
+| SHARP tap or ERP menu → generate → open → close or retry | One conversion across windows. Model unloads before rendering, progress follows the requesting viewer, and each mode opens with its own placement. |
+| SHARP generation or presentation → navigation, removal, lock or access loss | Cancel stale work and dismiss stale scenes. Remove affected cached files on removal, lock or access loss. |
 | Pending Move/Delete → success/failure, source playlist changes | Immediate successor stays prepared; exact item changes; failure restores only that item in every window. |
 | Photos → vault; vault → Photos; vault membership move | Retire invalid source safely, preserve unrelated cache entries, prepare destination items. |
 | Bin → Put Back/Delete Permanently/Empty Bin, mixed stores | Frozen IDs only, cancel unchanged, no cache resurrection or unrelated deletion. |

@@ -11,6 +11,10 @@ settings:
     SWIFT_APPROACHABLE_CONCURRENCY: YES
     SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+packages:
+  SharpSceneViewer:
+    url: https://github.com/llucid-97/SharpSceneViewer.git
+    revision: 8bf72d25458a35b52d2ea0e0db0859211613143f
 targets:
   SimpleVisionGallery:
     type: application
@@ -36,6 +40,8 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: YES
     dependencies:
       - target: GalleryShareExtension
+      - package: SharpSceneViewer
+        product: SplatCore
   GalleryShareExtension:
     type: app-extension
     platform: visionOS

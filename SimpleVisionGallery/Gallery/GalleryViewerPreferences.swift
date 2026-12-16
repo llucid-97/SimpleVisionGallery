@@ -5,6 +5,8 @@ import simd
 enum GalleryViewerPreferences {
     static let prefetchWindowKey = "gallery.spatialPrefetchWindow.v1"
     static let backwardPrefetchWindowKey = "gallery.spatialBackwardPrefetchWindow.v1"
+    static let experimentalSharpViewerKey = "gallery.viewer.experimentalSharpViewer.v1"
+    static let defaultExperimentalSharpViewerEnabled = false
     static let loopVideosKey = "gallery.loopVideos.v1"
     static let pairedYawKey = "gallery.pairedYawDegrees.v1"
     static let pairedPitchKey = "gallery.pairedPitchDegrees.v1"

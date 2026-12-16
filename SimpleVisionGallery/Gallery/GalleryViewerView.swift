@@ -5,6 +5,7 @@ import AVKit
 import OSLog
 @preconcurrency import Photos
 import RealityKit
+import SplatCore
 import SwiftUI
 import UIKit
 
@@ -316,6 +317,12 @@ private struct GalleryViewerPane: View {
     @Environment(\.openWindow) private var openWindow
     @State private var media = GalleryViewerMedia()
     @State private var spatialEnabled = true
+    @AppStorage(GalleryViewerPreferences.experimentalSharpViewerKey)
+    private var experimentalSharpViewerEnabled = GalleryViewerPreferences.defaultExperimentalSharpViewerEnabled
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    private var sharp: ExperimentalSharpCoordinator { .shared }
+    private var nativeSpatialEnabled: Bool { spatialEnabled && !experimentalSharpViewerEnabled }
     @State private var actionError: String?
     @StateObject private var sharing = GalleryShareController()
     @State private var pendingDelete: GalleryViewerDeleteTarget?
@@ -329,7 +336,7 @@ private struct GalleryViewerPane: View {
 
     private var loadKey: GalleryViewerLoadKey {
         GalleryViewerLoadKey(assetID: session.currentItem?.localIdentifier,
-            modified: session.currentItem?.modificationDate, spatial: spatialEnabled)
+            modified: session.currentItem?.modificationDate, spatial: nativeSpatialEnabled)
     }
 
     private var upcomingAssets: [GalleryMediaItem] {
@@ -424,6 +431,16 @@ private struct GalleryViewerPane: View {
                             .font(.caption).foregroundStyle(.secondary)
                             .accessibilityIdentifier("gallery-viewer-photos-pending")
                     }
+                    if experimentalSharpViewerEnabled, sharp.statusOwner == session.id {
+                        if let message = sharp.status {
+                            ProgressView(message).font(.caption)
+                                .accessibilityIdentifier("gallery-sharp-progress")
+                        }
+                        if let error = sharp.error {
+                            Text(error).font(.caption).foregroundStyle(.red)
+                                .accessibilityIdentifier("gallery-sharp-error")
+                        }
+                    }
                     if let actionError {
                         Text(actionError).font(.caption).foregroundStyle(.red).lineLimit(2)
                     } else if let errorMessage = deleteQueue.errorMessage {
@@ -437,16 +454,18 @@ private struct GalleryViewerPane: View {
         .task(id: loadKey) {
             let requestedKey = loadKey
             loadedKey = nil
+            media.setSpatialImagePrefetch(!experimentalSharpViewerEnabled)
             media.prefetch(items: prefetchAssets, excludingCurrent: session.currentItem,
                 preserving: session.currentItem)
             if let item = session.currentItem {
-                await media.load(item: item, spatialEnabled: spatialEnabled)
+                await media.load(item: item, spatialEnabled: nativeSpatialEnabled)
             } else { media.cancel() }
             guard !Task.isCancelled, requestedKey == loadKey else { return }
             loadedKey = requestedKey
             refreshPrefetch()
         }
         .onDisappear {
+            if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
             loadedKey = nil
             media.cancel()
             if moveTarget?.sessionID == session.id { moveTarget = nil }
@@ -474,6 +493,13 @@ private struct GalleryViewerPane: View {
             sharing.tearDown()
         }
         .onChange(of: prefetchKeys) { _, _ in refreshPrefetch() }
+        .onChange(of: experimentalSharpViewerEnabled) { _, enabled in
+            media.setSpatialImagePrefetch(!enabled)
+            if !enabled { sharp.cancel(owner: session.id) }
+        }
+        .onChange(of: session.currentItem?.cacheKey) { _, _ in
+            if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
+        }
         .onChange(of: session.currentItem?.localIdentifier) { _, newID in
             if let target = moveTarget, target.sessionID == session.id,
                target.assetID != newID { moveTarget = nil }
@@ -681,7 +707,7 @@ private struct GalleryViewerPane: View {
                 Button("Retry") {
                     Task {
                         if let item = session.currentItem {
-                            await media.load(item: item, spatialEnabled: spatialEnabled)
+                            await media.load(item: item, spatialEnabled: nativeSpatialEnabled)
                         }
                     }
                 }
@@ -702,13 +728,33 @@ private struct GalleryViewerPane: View {
             .accessibilityIdentifier("gallery-viewer-previous")
 
             if session.currentItem?.mediaType == .image {
-                Button { spatialEnabled.toggle() } label: {
-                    GalleryViewerActionLabel(title: spatialEnabled ? "Original" : "Spatial Scene",
-                        symbol: spatialEnabled ? "photo" : "cube")
+                if experimentalSharpViewerEnabled {
+                    Button { startSharp(.portal) } label: {
+                        GalleryViewerActionLabel(title: "Spatial Scene", symbol: "cube")
+                    }
+                    .accessibilityLabel("Show spatial scene")
+                    .accessibilityIdentifier("gallery-viewer-spatial")
+                    .accessibilityValue("Original")
+                    .contextMenu {
+                        Button("Normal 2D Spatial Scene (SHARP)") { startSharp(.portal) }
+                        Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive) }
+                    }
+                    .disabled(!sharp.canStart)
+                } else {
+                    Button { spatialEnabled.toggle() } label: {
+                        GalleryViewerActionLabel(title: spatialEnabled ? "Original" : "Spatial Scene",
+                            symbol: spatialEnabled ? "photo" : "cube")
+                    }
+                    .accessibilityLabel(spatialEnabled ? "Show original" : "Show spatial scene")
+                    .accessibilityIdentifier("gallery-viewer-spatial")
+                    .accessibilityValue(media.isShowingSpatial ? "Spatial Scene" : "Original")
                 }
-                .accessibilityLabel(spatialEnabled ? "Show original" : "Show spatial scene")
-                .accessibilityIdentifier("gallery-viewer-spatial")
-                .accessibilityValue(media.isShowingSpatial ? "Spatial Scene" : "Original")
+            }
+            if experimentalSharpViewerEnabled, sharp.isOpen {
+                Button { sharp.close() } label: {
+                    GalleryViewerActionLabel(title: "Close 3D Scene", symbol: "xmark")
+                }
+                .accessibilityIdentifier("gallery-sharp-close")
             }
 
             if session.currentItem?.mediaType == .video {
@@ -796,6 +842,11 @@ private struct GalleryViewerPane: View {
 
     private var isInRecycleBin: Bool {
         GalleryRecycleBin.isRecycleBinTitle(session.albumTitle)
+    }
+
+    private func startSharp(_ mode: SplatViewingMode) {
+        guard let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
+        sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace, dismiss: dismissImmersiveSpace)
     }
 
     private var isVaultItem: Bool { session.currentItem?.vaultRecord != nil }

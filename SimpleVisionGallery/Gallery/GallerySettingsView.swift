@@ -7,6 +7,8 @@ struct GallerySettingsView: View {
     @AppStorage(GalleryAppearance.accentColorKey)
     private var accentRGB = GalleryAppearance.defaultAccentRGB
     #if os(visionOS)
+    @AppStorage(GalleryViewerPreferences.experimentalSharpViewerKey)
+    private var experimentalSharpViewerEnabled = GalleryViewerPreferences.defaultExperimentalSharpViewerEnabled
     @AppStorage(GalleryViewerPreferences.pairedYawKey)
     private var pairedYaw = GalleryViewerPreferences.defaultPairedYaw
     @AppStorage(GalleryViewerPreferences.pairedPitchKey)
@@ -124,6 +126,24 @@ struct GallerySettingsView: View {
                         .disabled(pairedYaw == GalleryViewerPreferences.defaultPairedYaw &&
                             pairedPitch == GalleryViewerPreferences.defaultPairedPitch)
                         .accessibilityIdentifier("gallery-dual-angles-reset")
+                    }
+                    Divider()
+                    GallerySettingsSection(title: "Experimental") {
+                        Toggle("Experimental SHARP Spatial Scenes", isOn: $experimentalSharpViewerEnabled)
+                            .tint(LensLabTheme.cyan)
+                            .accessibilityIdentifier("gallery-experimental-sharp")
+                        Text("Off keeps Apple Spatial Scenes. On lets you tap Spatial Scene for a 2D SHARP portal. Press and hold for “Treat as 180° Equirectangular (ERP),” which uses seven crops to fill the view without a portal frame.")
+                            .font(.callout)
+                            .foregroundStyle(LensLabTheme.mutedInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Text("Sharp.mlmodelc")
+                            Spacer()
+                            Text(ExperimentalSharpCoordinator.modelLocation.rawValue)
+                                .foregroundStyle(LensLabTheme.mutedInk)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("gallery-sharp-model-status")
                     }
                     #endif
 
