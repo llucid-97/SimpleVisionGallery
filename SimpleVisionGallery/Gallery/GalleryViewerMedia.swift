@@ -49,6 +49,7 @@ final class GalleryViewerMedia {
     private(set) var isShowingSpatial = false
     private var generation = UUID()
     private var activeLoad: Task<Void, Never>?
+    private var prefetchImagesSpatially = true
     private var desiredPrefetchAssets: [GalleryMediaItem] = []
     private var requestedPrefetchAssets: [GalleryMediaItem] = []
     private var requestedExcludingCurrent: GalleryMediaItem?
@@ -464,6 +465,18 @@ final class GalleryViewerMedia {
         player?.actionAtItemEnd = enabled ? .none : .pause
     }
 
+    func setSpatialImagePrefetch(_ enabled: Bool) {
+        guard prefetchImagesSpatially != enabled else { return }
+        prefetchImagesSpatially = enabled
+        if let prefetchKey, desiredPrefetchAssets.contains(where: {
+            $0.mediaType == .image && GallerySceneCache.key(for: $0) == prefetchKey
+        }) {
+            cancelPrefetchWork()
+        }
+        if enabled { GallerySceneCache.shared.dropOriginalImageLookahead() }
+        startPrefetchIfNeeded()
+    }
+
     /// A small, ordered lookahead window. Each viewer prepares one item at a time.
     func prefetch(assets: [PHAsset], excludingCurrent: PHAsset? = nil, preserving: PHAsset? = nil) {
         prefetch(items: assets.map(GalleryMediaItem.photos),
@@ -640,6 +653,7 @@ final class GalleryViewerMedia {
             guard pixelEstimate <= Double(pixelBudgetPerViewer - usedPixels) else { continue }
             let remainingPixels = pixelBudgetPerViewer - usedPixels
             let priority = GalleryPrefetchPriority()
+            let spatial = prefetchImagesSpatially
             let task = Task(priority: .utility) { @MainActor in
                 try Task.checkCancellation()
                 if asset.mediaType == .video {
@@ -648,7 +662,7 @@ final class GalleryViewerMedia {
                 }
                 return GalleryPrefetchedMedia.image(
                     try await GallerySceneCache.shared.image(
-                        for: asset, spatial: true, foreground: priority.foreground, pixelBudget: remainingPixels
+                        for: asset, spatial: spatial, foreground: priority.foreground, pixelBudget: remainingPixels
                     )
                 )
             }
@@ -1319,6 +1333,13 @@ private final class GallerySceneCache {
     }
 
     var prefetchOwnerCount: Int { max(1, demands.count) }
+
+    func dropOriginalImageLookahead() {
+        retainedPrefetch = retainedPrefetch.filter { _, entry in
+            if case .image(let image) = entry.media { return image.attemptedSpatial }
+            return true
+        }
+    }
 
     func hasPrefetched(_ key: String, owner: UUID) -> Bool {
         retainedPrefetch[key]?.owners.contains(owner) == true
@@ -2202,7 +2223,7 @@ private nonisolated final class GalleryPrerollCompletion: @unchecked Sendable {
 }
 
 @MainActor
-private enum GalleryVaultMediaRequest {
+enum GalleryVaultMediaRequest {
     static func imageData(_ item: GalleryMediaItem) async throws -> Data {
         switch item {
         case .photos(let asset):
@@ -2237,7 +2258,7 @@ private enum GalleryVaultMediaRequest {
         return video
     }
 
-    static func video(_ item: GalleryMediaItem) async throws -> GalleryPreparedVideo {
+    fileprivate static func video(_ item: GalleryMediaItem) async throws -> GalleryPreparedVideo {
         switch item {
         case .photos(let asset):
             let video = GalleryPreparedVideo(asset: try await GalleryMediaRequest<AVAsset>.video(asset))

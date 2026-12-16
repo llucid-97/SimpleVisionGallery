@@ -1,7 +1,17 @@
 import SwiftUI
+#if os(visionOS)
+import CompositorServices
+import SplatCore
+#endif
 
 @main
 struct SimpleVisionGalleryApp: App {
+    #if os(visionOS)
+    init() {
+        ExperimentalSharpCoordinator.clearStaleFiles()
+    }
+    #endif
+
     var body: some Scene {
         WindowGroup("Simple Vision Gallery", id: GalleryMainWindow.sceneID, for: String.self) { _ in
             galleryContent
@@ -63,6 +73,25 @@ struct SimpleVisionGalleryApp: App {
         .windowStyle(.plain)
         .windowResizability(.contentSize)
         .defaultWindowPlacement { _, _ in WindowPlacement(nil) }
+
+        #if os(visionOS)
+        ImmersiveSpace(id: ExperimentalSharpSpace.id) {
+            let scene = ExperimentalSharpCoordinator.shared.presentation
+            CompositorLayer(configuration: ExperimentalSharpLayerConfiguration()) { layer in
+                guard let scene else { return }
+                SplatVisionRenderer.start(layer, sceneURL: scene.url, viewingModeOverride: scene.mode) { error in
+                    Task { @MainActor in
+                        ExperimentalSharpCoordinator.shared.rendererFailed(token: scene.token, message: error)
+                    }
+                } onStopped: {
+                    Task { @MainActor in
+                        ExperimentalSharpCoordinator.shared.rendererStopped(token: scene.token)
+                    }
+                }
+            }
+        }
+        .immersionStyle(selection: .constant(.mixed), in: .mixed)
+        #endif
     }
 
     @ViewBuilder private var galleryContent: some View {
@@ -78,3 +107,26 @@ struct SimpleVisionGalleryApp: App {
     }
 
 }
+
+
+#if os(visionOS)
+/// Matches SharpSceneViewer's ContentStageConfiguration at the package pin.
+private struct ExperimentalSharpLayerConfiguration: CompositorLayerConfiguration {
+    func makeConfiguration(capabilities: LayerRenderer.Capabilities,
+                           configuration: inout LayerRenderer.Configuration) {
+        configuration.depthFormat = .depth32Float
+        configuration.colorFormat = .bgra8Unorm_srgb
+        configuration.isFoveationEnabled = capabilities.supportsFoveation
+        let options: LayerRenderer.Capabilities.SupportedLayoutsOptions =
+            capabilities.supportsFoveation ? [.foveationEnabled] : []
+        let layouts = capabilities.supportedLayouts(options: options)
+        if layouts.contains(.layered) {
+            configuration.layout = .layered
+        } else if layouts.contains(.shared) {
+            configuration.layout = .shared
+        } else {
+            configuration.layout = .dedicated
+        }
+    }
+}
+#endif
