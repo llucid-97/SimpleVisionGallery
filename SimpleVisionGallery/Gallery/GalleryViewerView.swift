@@ -509,6 +509,7 @@ private struct GalleryViewerPane: View {
             }
         }
         .task(id: loadKey) {
+            guard !Task.isCancelled else { return }
             let requestedKey = loadKey
             loadedKey = nil
             if experimentalSharpViewerEnabled { refreshSharpPrefetch() }

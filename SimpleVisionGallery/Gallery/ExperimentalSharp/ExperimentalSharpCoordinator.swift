@@ -270,7 +270,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         prefetchOwners.removeAll { $0 == owner }
         if inlinePortalOwner == owner { closeInlinePortal(owner: owner) }
         if activeViewers.remove(owner) != nil, activeViewerCount == 0 {
-            if state == nil { work?.cancel() }
+            work?.cancel()
             unloadAfterPrefetch()
         } else {
             reconcilePrefetch()
@@ -316,7 +316,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         failedPrefetches.removeAll()
         portalAssetCache.removeAll()
         portalUsageOrder.removeAll()
-        if state == nil { work?.cancel() }
+        work?.cancel()
         if inlinePortalOwner != nil { clearInlinePortal() }
         unloadAfterPrefetch()
     }
