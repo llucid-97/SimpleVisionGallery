@@ -5,7 +5,8 @@ final class Collection {
     init(_ allowed: Bool = true) { self.allowed = allowed }
     func canPerform(_ action: Action) -> Bool { allowed }
 }
-struct GalleryAlbum { let id: String; let title: String; let collection: Collection? }
+struct GalleryAlbum { let id: String; let title: String; let collection: Collection?; var filesystemAlbum: Folder? = nil }
+struct Folder { let isAvailable: Bool }
 struct GalleryVaultAlbum { let id: String; let title: String; let position: Int? }
 enum GalleryVaultRecycleBin { static let id = "vault-recycle-bin" }
 enum GalleryRecycleBin {

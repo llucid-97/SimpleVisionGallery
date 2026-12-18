@@ -69,6 +69,7 @@ struct GalleryCinemaDesign: View {
                 ornamentNavigation("Recycle Bin", symbol: "trash", selected: context.manager.librarySection == .recycleBin) { context.selectSection(.recycleBin) }
                 Divider().padding(.horizontal, 12)
                 ornamentNavigation("Private Vault", symbol: "lock", selected: false, action: context.showVault)
+                filesystemMenu(expanded: true)
                 ornamentNavigation("Settings", symbol: "gearshape", selected: false, action: context.showSettings)
             }
             .padding(12).frame(width: 190)
@@ -153,6 +154,7 @@ struct GalleryCinemaDesign: View {
             sectionButton(.photos, symbol: "photo.on.rectangle", title: "Photos")
             sectionButton(.recycleBin, symbol: "trash", title: "Recycle Bin")
 
+            filesystemMenu(expanded: sidebarExpanded)
             if !vault.isUnlocked {
                 Button(action: context.showVault) {
                     railItem(symbol: "lock", title: "Private Vault", selected: false)
@@ -219,6 +221,68 @@ struct GalleryCinemaDesign: View {
         .contentShape([.interaction, .hoverEffect], RoundedRectangle(cornerRadius: 15))
     }
 
+    private func filesystemMenu(expanded: Bool) -> some View {
+        Menu {
+            Button("Add Folder…", systemImage: "folder.badge.plus", action: context.addFolder)
+            Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
+            Divider()
+            ForEach(context.manager.albums.filter { $0.filesystemAlbum != nil }) { album in
+                Button {
+                    openFolder(album)
+                } label: {
+                    Label(album.title, systemImage: album.filesystemAlbum?.isAvailable == true ? "folder" : "link.badge.plus")
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "folder").frame(width: 28)
+                if expanded { Text("Filesystem").lineLimit(1).minimumScaleFactor(0.85) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: expanded ? .leading : .center)
+            .padding(.horizontal, expanded ? 12 : 0)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Filesystem")
+        .hoverEffect(.highlight)
+    }
+
+    private func openFolder(_ album: GalleryAlbum) {
+        if album.filesystemAlbum?.isAvailable == false { context.relinkFolder(album) }
+        else { context.openAlbum(album) }
+    }
+
+    private var folderSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Filesystem", systemImage: "folder").font(.headline)
+                Spacer()
+                Button("Add Folder…", systemImage: "plus", action: context.addFolder)
+                Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 245), spacing: 8)], spacing: 8) {
+                ForEach(context.albums.filter { $0.filesystemAlbum != nil }) { album in
+                    Button { openFolder(album) } label: {
+                        HStack {
+                            Image(systemName: album.filesystemAlbum?.isBuiltInPreCooked == true ? "cube" : "folder")
+                            VStack(alignment: .leading) {
+                                Text(album.title).lineLimit(1)
+                                if album.filesystemAlbum?.isAvailable == false {
+                                    Text("Unavailable — Relink Folder").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .contextMenu { GalleryDesignAlbumActions(context: context, album: album) }
+                    .accessibilityIdentifier("gallery-album-\(album.id)")
+                }
+            }
+        }
+        .padding(.bottom, 12)
+    }
+
     private func albumLobby(width: CGFloat, showsHeader: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             if showsHeader {
@@ -241,13 +305,14 @@ struct GalleryCinemaDesign: View {
                 emptyState
             } else {
                 ScrollView {
+                    if context.albums.contains(where: { $0.filesystemAlbum != nil }) { folderSection }
                     LazyVGrid(
                         columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top),
                             count: dynamicTypeSize.isAccessibilitySize ? 1 : (width < 1100 ? 2 : 3)),
                         alignment: .leading,
                         spacing: 8
                     ) {
-                        ForEach(context.albums) { album in
+                        ForEach(context.albums.filter { $0.filesystemAlbum == nil }) { album in
                             albumCard(album)
                         }
                     }

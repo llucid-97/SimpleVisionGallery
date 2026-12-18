@@ -84,6 +84,7 @@ final class GalleryViewerMedia {
     private var currentVideo: GalleryPreparedVideo?
     private var vaultLockObserver: GalleryNotificationToken?
     private var vaultHideObserver: GalleryNotificationToken?
+    private var filesystemObserver: GalleryNotificationToken?
     private var photosAccessObserver: GalleryNotificationToken?
     private var preparedKey: String?
     private var isSceneActive = true
@@ -143,6 +144,13 @@ final class GalleryViewerMedia {
                 ?? Set(note.userInfo?["sourceIdentifiers"] as? [String] ?? [])
             MainActor.assumeIsolated { self?.didHideItems(ids) }
         })
+        filesystemObserver = GalleryNotificationToken(NotificationCenter.default.addObserver(
+            forName: .galleryFilesystemDidRemoveItems, object: nil, queue: nil
+        ) { [weak self] note in
+            let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String>
+                ?? Set(note.userInfo?["sourceIdentifiers"] as? [String] ?? [])
+            MainActor.assumeIsolated { self?.didHideItems(ids) }
+        })
         photosAccessObserver = GalleryNotificationToken(NotificationCenter.default.addObserver(
             forName: .galleryPhotosAccessDidRevoke, object: nil, queue: nil
         ) { [weak self] _ in
@@ -187,6 +195,7 @@ final class GalleryViewerMedia {
 
     func load(item asset: GalleryMediaItem, spatialEnabled requestedSpatial: Bool) async {
         guard !Task.isCancelled else { return }
+        guard !asset.isSharpScene else { cancel(); return }
         guard asset.vaultRecord == nil || GalleryVaultStorage.shared.isUnlocked else {
             cancel()
             return
@@ -602,7 +611,7 @@ final class GalleryViewerMedia {
         var hasNextVideo = false
         desiredPrefetchAssets = Array(assets.prefix(itemShare)).filter {
             let key = GallerySceneCache.key(for: $0)
-            guard key != currentAssetKey, seen.insert(key).inserted else { return false }
+            guard !$0.isSharpScene, key != currentAssetKey, seen.insert(key).inserted else { return false }
             guard $0.mediaType == .video else { return true }
             guard !hasNextVideo else { return false }
             hasNextVideo = true
@@ -809,10 +818,10 @@ final class GalleryViewerMedia {
 
     private func photosAccessDidRevoke() {
         clearSharpComparison()
-        if let currentKey, !currentKey.hasPrefix("vault:") {
+        if let currentKey, !currentKey.hasPrefix("vault:"), !currentKey.hasPrefix("filesystem:") {
             cancel()
         } else {
-            prefetch(items: requestedPrefetchAssets.filter { $0.vaultRecord != nil })
+            prefetch(items: requestedPrefetchAssets.filter { $0.photosAsset == nil })
         }
     }
 
@@ -1019,6 +1028,7 @@ private final class GallerySceneCache {
     private var warningObserver: NSObjectProtocol?
     private var vaultLockObserver: NSObjectProtocol?
     private var vaultHideObserver: NSObjectProtocol?
+    private var filesystemObserver: NSObjectProtocol?
     private var photosAccessObserver: NSObjectProtocol?
     private var vaultGeneration = UUID()
     private var photosGeneration = UUID()
@@ -1037,6 +1047,13 @@ private final class GallerySceneCache {
         }
         vaultHideObserver = NotificationCenter.default.addObserver(
             forName: .galleryVaultDidHideItems, object: nil, queue: nil
+        ) { [weak self] note in
+            let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String>
+                ?? Set(note.userInfo?["sourceIdentifiers"] as? [String] ?? [])
+            MainActor.assumeIsolated { self?.clearSources(ids) }
+        }
+        filesystemObserver = NotificationCenter.default.addObserver(
+            forName: .galleryFilesystemDidRemoveItems, object: nil, queue: nil
         ) { [weak self] note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String>
                 ?? Set(note.userInfo?["sourceIdentifiers"] as? [String] ?? [])
@@ -1080,16 +1097,17 @@ private final class GallerySceneCache {
     }
 
     private func clearPhotos() {
+        func keep(_ key: String) -> Bool { key.hasPrefix("vault:") || key.hasPrefix("filesystem:") }
         photosGeneration = UUID()
-        for (key, value) in pending where !key.hasPrefix("vault:") { value.task.cancel() }
-        for (key, value) in pendingVideos where !key.hasPrefix("vault:") { value.task.cancel() }
-        if let key = videoPrerollReservation?.key, !key.hasPrefix("vault:") { clearSpeculativeVideoPreroll() }
-        pending = pending.filter { $0.key.hasPrefix("vault:") }
-        pendingVideos = pendingVideos.filter { $0.key.hasPrefix("vault:") }
-        entries = entries.filter { $0.key.hasPrefix("vault:") }
-        completedVideos = completedVideos.filter { $0.key.hasPrefix("vault:") }
-        retainedPrefetch = retainedPrefetch.filter { $0.key.hasPrefix("vault:") }
-        removeDemandKeys { !$0.hasPrefix("vault:") }
+        for (key, value) in pending where !keep(key) { value.task.cancel() }
+        for (key, value) in pendingVideos where !keep(key) { value.task.cancel() }
+        if let key = videoPrerollReservation?.key, !keep(key) { clearSpeculativeVideoPreroll() }
+        pending = pending.filter { keep($0.key) }
+        pendingVideos = pendingVideos.filter { keep($0.key) }
+        entries = entries.filter { keep($0.key) }
+        completedVideos = completedVideos.filter { keep($0.key) }
+        retainedPrefetch = retainedPrefetch.filter { keep($0.key) }
+        removeDemandKeys { !keep($0) }
         hiddenSourceGenerations.removeAll()
     }
 
@@ -1452,7 +1470,7 @@ private final class GallerySceneCache {
                 throw CancellationError()
             }
             guard (asset.vaultRecord == nil || (vaultGeneration == expectedVaultGeneration && GalleryVaultStorage.shared.isUnlocked)),
-                  (asset.vaultRecord != nil || photosGeneration == expectedPhotosGeneration),
+                  (asset.photosAsset == nil || photosGeneration == expectedPhotosGeneration),
                   hiddenSourceGenerations[asset.localIdentifier] == expectedSourceGeneration else {
                 throw CancellationError()
             }
@@ -1698,7 +1716,7 @@ private final class GallerySceneCache {
                 throw CancellationError()
             }
             guard (asset.vaultRecord == nil || (vaultGeneration == expectedVaultGeneration && GalleryVaultStorage.shared.isUnlocked)),
-                  (asset.vaultRecord != nil || photosGeneration == expectedPhotosGeneration),
+                  (asset.photosAsset == nil || photosGeneration == expectedPhotosGeneration),
                   hiddenSourceGenerations[asset.localIdentifier] == expectedSourceGeneration else {
                 throw CancellationError()
             }
@@ -2155,6 +2173,7 @@ private extension GalleryMediaRequest where Value == AVAsset {
 private final class GalleryPreparedVideo {
     let asset: AVAsset
     private let plaintextURL: URL?
+    private let filesystemLease: GalleryFilesystemLease?
     var onPrefetchRelease: (@MainActor () -> Void)?
     var onPrerollRelease: (@MainActor () -> Void)?
     var onPrerollConsumed: (@MainActor () -> Void)?
@@ -2172,7 +2191,8 @@ private final class GalleryPreparedVideo {
     private(set) var isForeground = false
     var isVault: Bool { plaintextURL != nil }
     var hasPrerolledPlayer: Bool { prerolledPlayer != nil }
-    init(asset: AVAsset, plaintextURL: URL? = nil) {
+    init(asset: AVAsset, plaintextURL: URL? = nil, filesystemLease: GalleryFilesystemLease? = nil) {
+        self.filesystemLease = filesystemLease
         self.asset = asset
         self.plaintextURL = plaintextURL
     }
@@ -2405,6 +2425,14 @@ private nonisolated final class GalleryPrerollCompletion: @unchecked Sendable {
 enum GalleryVaultMediaRequest {
     static func imageData(_ item: GalleryMediaItem) async throws -> Data {
         switch item {
+        case .filesystem(let record):
+            guard record.mediaKind == .photo else { throw GalleryMediaError.missingMedia }
+            let data = try await Task.detached(priority: .userInitiated) {
+                let lease = try record.lease()
+                return try withExtendedLifetime(lease) { try Data(contentsOf: lease.url) }
+            }.value
+            try Task.checkCancellation()
+            return data
         case .photos(let asset):
             return try await GalleryMediaRequest<Data>.imageData(asset)
         case .vault(let record):
@@ -2439,6 +2467,11 @@ enum GalleryVaultMediaRequest {
 
     fileprivate static func video(_ item: GalleryMediaItem) async throws -> GalleryPreparedVideo {
         switch item {
+        case .filesystem(let record):
+            guard record.mediaKind == .video else { throw GalleryMediaError.missingMedia }
+            let lease = try await Task.detached { try record.lease() }.value
+            let video = GalleryPreparedVideo(asset: AVURLAsset(url: lease.url), filesystemLease: lease)
+            return try await prepareVideo(video, spatialHint: false)
         case .photos(let asset):
             let video = GalleryPreparedVideo(asset: try await GalleryMediaRequest<AVAsset>.video(asset))
             return try await prepareVideo(video, spatialHint: item.mediaSubtypes.contains(.spatialMedia))

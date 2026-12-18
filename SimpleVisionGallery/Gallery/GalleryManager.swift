@@ -68,6 +68,7 @@ struct GalleryAlbum: Identifiable, Hashable {
     let photoCount: Int
     let videoCount: Int
     let latestModificationDate: Date?
+    let filesystemAlbum: GalleryFilesystemAlbum?
 
     init(
         id: String,
@@ -78,7 +79,8 @@ struct GalleryAlbum: Identifiable, Hashable {
         virtualScope: GalleryVirtualScope? = nil,
         photoCount: Int? = nil,
         videoCount: Int? = nil,
-        latestModificationDate: Date? = nil
+        latestModificationDate: Date? = nil,
+        filesystemAlbum: GalleryFilesystemAlbum? = nil
     ) {
         self.id = id
         self.title = title
@@ -89,6 +91,7 @@ struct GalleryAlbum: Identifiable, Hashable {
         self.photoCount = photoCount ?? Self.mediaAssetCount(in: collection, type: .image)
         self.videoCount = videoCount ?? Self.mediaAssetCount(in: collection, type: .video)
         self.latestModificationDate = latestModificationDate
+        self.filesystemAlbum = filesystemAlbum
     }
 
     private static func mediaAssetCount(in collection: PHAssetCollection?, type: PHAssetMediaType) -> Int {
@@ -107,7 +110,7 @@ struct GalleryAlbum: Identifiable, Hashable {
     }
 
     func visibleWithLockedVault(emptyAlbumIDs: Set<String>) -> Bool {
-        virtualScope != nil || GalleryRecycleBin.isRecycleBin(self)
+        filesystemAlbum != nil || virtualScope != nil || GalleryRecycleBin.isRecycleBin(self)
             || (collection != nil && !emptyAlbumIDs.contains(id))
     }
 }
@@ -235,6 +238,7 @@ enum GalleryAssetSortMode: String, CaseIterable, Identifiable {
     case photosOrder
     case name
     case date
+    case size
     case random
 
     var id: String { rawValue }
@@ -247,6 +251,8 @@ enum GalleryAssetSortMode: String, CaseIterable, Identifiable {
             return "Name"
         case .date:
             return "Date"
+        case .size:
+            return "Size"
         case .random:
             return "Random"
         }
@@ -260,6 +266,8 @@ enum GalleryAssetSortMode: String, CaseIterable, Identifiable {
             return "textformat"
         case .date:
             return "calendar"
+        case .size:
+            return "externaldrive"
         case .random:
             return "shuffle"
         }
@@ -566,6 +574,9 @@ nonisolated struct GalleryVaultIndex: Sendable {
                     let earlier = (a.creationDate ?? .distantPast) < (b.creationDate ?? .distantPast)
                     return ascending ? earlier : !earlier
                 }
+            case .size:
+                // Size is defined only for filesystem records with a real byte count.
+                if a.sourceIdentifier != b.sourceIdentifier { return a.sourceIdentifier < b.sourceIdentifier }
             case .random:
                 if lhs.2 != rhs.2 { return lhs.2 < rhs.2 }
             }
@@ -706,6 +717,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     private static let assetSortModeDefaultsKey = "gallery.assetSortMode.v1"
     private static let nameSortAscendingDefaultsKey = "gallery.nameSortAscending.v1"
     private static let dateSortAscendingDefaultsKey = "gallery.dateSortAscending.v1"
+    private static let sizeSortAscendingDefaultsKey = "gallery.sizeSortAscending.v1"
     private static let mediaFilterDefaultsKey = "gallery.mediaFilter.v1"
     private static let albumSortModeDefaultsKey = "gallery.albumSortMode.v1"
     private static let albumCustomOrderDefaultsKey = "gallery.albumCustomOrder.v1"
@@ -734,6 +746,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     @Published var mediaSearchQuery = ""
     @Published private(set) var nameSortAscending = true
     @Published private(set) var dateSortAscending = false
+    @Published private(set) var sizeSortAscending = true
     @Published private(set) var isSortingAssets = false
     @Published private(set) var sortingMessage: String?
     @Published var selectedAlbum: GalleryAlbum?
@@ -800,6 +813,10 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     private var vaultSubscription: AnyCancellable?
     private var vaultIndex = GalleryVaultIndex()
     private var currentVaultRecords: [GalleryVaultRecord] = []
+    private var currentFilesystemRecords: [GalleryFilesystemMediaRecord] = []
+    private var indexedFilesystemAlbumID: UUID?
+    private var indexedFilesystemRecords: [GalleryFilesystemMediaRecord] = []
+    private var filesystemAlbumSummaries: [UUID: (total: Int, photos: Int, videos: Int, latest: Date?)] = [:]
     private var currentVaultPositions: [UUID: Int] = [:]
     private var currentVaultDisplayIndex = GalleryPlaylistIndex(originalCount: 0)
     private var currentVaultQueryKey: GalleryVaultQueryKey?
@@ -807,6 +824,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     private var restoredVaultIDs: Set<UUID> = []
     private var vaultShuffleSeed = UUID()
     private var vaultTransferSubscription: AnyCancellable?
+    private var filesystemRemoveSubscription: AnyCancellable?
+    private var filesystemChangeSubscription: AnyCancellable?
     private var vaultRestoreSubscription: AnyCancellable?
     private var vaultBusySubscription: AnyCancellable?
     private var deleteQueueSubscription: AnyCancellable?
@@ -868,6 +887,9 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         if UserDefaults.standard.object(forKey: Self.dateSortAscendingDefaultsKey) != nil {
             dateSortAscending = UserDefaults.standard.bool(forKey: Self.dateSortAscendingDefaultsKey)
         }
+        if UserDefaults.standard.object(forKey: Self.sizeSortAscendingDefaultsKey) != nil {
+            sizeSortAscending = UserDefaults.standard.bool(forKey: Self.sizeSortAscendingDefaultsKey)
+        }
         guard observesPhotoLibrary else { return }
         deleteQueueSubscription = GalleryDeleteQueue.shared.$pendingCount.sink { [weak self] _ in
             guard let self else { return }
@@ -902,6 +924,23 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
                 self.thumbnailCache.removeAllObjects()
                 #endif
                 self.imageManager.stopCachingImagesForAllAssets()
+            }
+        filesystemRemoveSubscription = NotificationCenter.default.publisher(for: .galleryFilesystemDidRemoveItems)
+            .sink { [weak self] notification in
+                guard let self, let ids = notification.userInfo?["sourceIdentifierSet"] as? Set<String>,
+                      self.currentFilesystemRecords.contains(where: { ids.contains($0.id) }) else { return }
+                self.indexedFilesystemRecords.removeAll { ids.contains($0.id) }
+                self.setCurrentFilesystemRecords(self.currentFilesystemRecords.filter { !ids.contains($0.id) })
+                self.totalAssetCount = self.currentFilesystemRecords.count
+                self.visibleAssetCount = min(self.visibleAssetCount, self.totalAssetCount)
+                self.clearSelection(silent: true)
+            }
+        filesystemChangeSubscription = NotificationCenter.default.publisher(for: .galleryFilesystemDidChange)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    await self?.loadAlbums(refreshSelectedAlbumAssets: true)
+                }
             }
         vaultBusySubscription = GalleryVaultService.shared.$isBusy.sink { [weak self] busy in
             guard let self else { return }
@@ -977,29 +1016,25 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         } else {
             vaultIndex = GalleryVaultIndex.fromPhotoLibrary(records: records, excludedIDs: restoredVaultIDs)
         }
-        let photosAlbumIDs = Set(albums.filter { $0.collection != nil }.map(\.id))
-        var current = albums.filter { $0.collection != nil }
-        for (id, title) in vaultIndex.albumTitles where !photosAlbumIDs.contains(id) {
-            current.append(GalleryAlbum(id: id, title: title, assetCount: 0, collection: nil,
-                coverAsset: nil, photoCount: 0, videoCount: 0))
-        }
-        albums = sortedAlbums(current)
+        albums = includingVaultAlbums(albums.filter { $0.collection != nil || $0.filesystemAlbum != nil })
         // Reconcile the selected album and selection after the vault index changes.
         if let album = selectedAlbum {
-            if album.collection == nil, album.virtualScope == nil, vaultIndex.albumTitles[album.id] == nil {
+            if album.collection == nil, album.filesystemAlbum == nil, album.virtualScope == nil, vaultIndex.albumTitles[album.id] == nil {
                 closeAlbum()
                 return
             }
-            let nextVaultRecords = vaultIndex.records(for: album, filter: mediaFilter, search: mediaSearchQuery,
-                sort: assetSortMode, ascending: assetSortAscending, shuffleSeed: vaultShuffleSeed,
-                preservingOrderOf: keepsCurrentOrder ? currentVaultRecords : nil,
-                changedIDs: service.publishingMutationIDs)
-            if !selectedIndexes.isEmpty,
-               !nextVaultRecords.elementsEqual(currentVaultRecords, by: { $0.id == $1.id }) {
-                clearSelection(silent: true)
+            if album.filesystemAlbum == nil {
+                let nextVaultRecords = vaultIndex.records(for: album, filter: mediaFilter, search: mediaSearchQuery,
+                    sort: assetSortMode, ascending: assetSortAscending, shuffleSeed: vaultShuffleSeed,
+                    preservingOrderOf: keepsCurrentOrder ? currentVaultRecords : nil,
+                    changedIDs: service.publishingMutationIDs)
+                if !selectedIndexes.isEmpty,
+                   !nextVaultRecords.elementsEqual(currentVaultRecords, by: { $0.id == $1.id }) {
+                    clearSelection(silent: true)
+                }
+                setCurrentVaultRecords(nextVaultRecords, album: album)
             }
-            setCurrentVaultRecords(nextVaultRecords, album: album)
-            totalAssetCount = nativeAssetCount + currentVaultDisplayIndex.count
+            totalAssetCount = nativeAssetCount + currentVaultDisplayIndex.count + currentFilesystemRecords.count
             visibleAssetCount = GalleryPagingPolicy.visibleCount(current: visibleAssetCount, total: totalAssetCount,
                 resetsForNewAlbum: false)
             selectedIndexes.remove(integersIn: totalAssetCount..<max(totalAssetCount, selectedIndexes.last.map { $0 + 1 } ?? 0))
@@ -1033,6 +1068,12 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         pendingDisplayIndexDirty = true
     }
 
+    private func setCurrentFilesystemRecords(_ records: [GalleryFilesystemMediaRecord]) {
+        currentFilesystemRecords = records
+        pendingDisplayIndexDirty = true
+        viewerSnapshotID = UUID()
+    }
+
     /// A verified restore event changes one index entry without rebuilding the album.
     private func removeRestoredVaultRecord(_ record: GalleryVaultRecord) {
         restoredVaultIDs.insert(record.id)
@@ -1041,7 +1082,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         if let offset = currentVaultPositions.removeValue(forKey: record.id),
            !currentVaultDisplayIndex.removed.contains(offset) {
             currentVaultDisplayIndex.remove(IndexSet(integer: offset))
-            totalAssetCount = nativeAssetCount + currentVaultDisplayIndex.count
+            totalAssetCount = nativeAssetCount + currentVaultDisplayIndex.count + currentFilesystemRecords.count
             visibleAssetCount = min(visibleAssetCount, totalAssetCount)
             clearSelection(silent: true)
             viewerSnapshotID = UUID()
@@ -1063,6 +1104,157 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     /// Private items for the whole album, independent of the current grid filter.
     func vaultRecords(in album: GalleryAlbum) -> [GalleryVaultRecord] {
         vaultIndex.records(for: album, filter: .all, search: "").filter { $0.state == .privateItem }
+    }
+
+    func addFilesystemFolder(_ url: URL) async throws {
+        _ = try await GalleryFilesystemAlbumService.shared.addFolder(url)
+        await loadAlbums(refreshSelectedAlbumAssets: false)
+    }
+
+    func relinkFilesystemAlbum(_ album: GalleryAlbum, to url: URL) async throws {
+        guard let filesystemAlbum = album.filesystemAlbum else { return }
+        try await GalleryFilesystemAlbumService.shared.relink(filesystemAlbum.id, to: url)
+        NotificationCenter.default.post(name: .galleryAlbumWasDeleted, object: nil, userInfo: ["albumID": album.id])
+        if indexedFilesystemAlbumID == filesystemAlbum.id {
+            let stale = Set(indexedFilesystemRecords.map(\.id))
+            indexedFilesystemRecords.removeAll()
+            currentFilesystemRecords.removeAll()
+            filesystemAlbumSummaries.removeValue(forKey: filesystemAlbum.id)
+            if !stale.isEmpty {
+                NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+                    object: nil, userInfo: ["sourceIdentifierSet": stale])
+            }
+        }
+        await loadAlbums(refreshSelectedAlbumAssets: false)
+        if selectedAlbum?.id == album.id, let refreshed = albums.first(where: { $0.id == album.id }) {
+            await openAlbum(refreshed)
+        }
+    }
+
+    func removeFilesystemAlbum(_ album: GalleryAlbum) async throws {
+        guard let filesystemAlbum = album.filesystemAlbum, !filesystemAlbum.isBuiltInPreCooked else { return }
+        try await GalleryFilesystemAlbumService.shared.removeAlbum(filesystemAlbum.id)
+        NotificationCenter.default.post(name: .galleryAlbumWasDeleted, object: nil, userInfo: ["albumID": album.id])
+        let stale = indexedFilesystemAlbumID == filesystemAlbum.id ? Set(indexedFilesystemRecords.map(\.id)) : []
+        if indexedFilesystemAlbumID == filesystemAlbum.id {
+            indexedFilesystemAlbumID = nil
+            indexedFilesystemRecords.removeAll()
+            currentFilesystemRecords.removeAll()
+        }
+        filesystemAlbumSummaries.removeValue(forKey: filesystemAlbum.id)
+        if !stale.isEmpty {
+            NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+                object: nil, userInfo: ["sourceIdentifierSet": stale])
+        }
+        if selectedAlbum?.id == album.id { closeAlbum() }
+        await loadAlbums(refreshSelectedAlbumAssets: false)
+    }
+
+    func refreshFilesystemAlbum(_ album: GalleryAlbum) async {
+        guard let filesystemAlbum = album.filesystemAlbum else { return }
+        do {
+            let records = try await GalleryFilesystemAlbumService.shared.records(in: filesystemAlbum.id)
+            try Task.checkCancellation()
+            guard albums.contains(where: { $0.filesystemAlbum?.id == filesystemAlbum.id &&
+                $0.filesystemAlbum?.bookmarkData == filesystemAlbum.bookmarkData }) else { return }
+            filesystemAlbumSummaries[filesystemAlbum.id] = filesystemSummary(records)
+            if let index = albums.firstIndex(where: { $0.id == album.id }) {
+                let summary = filesystemAlbumSummaries[filesystemAlbum.id]!
+                let updated = GalleryAlbum(id: album.id, title: album.title, assetCount: summary.total,
+                    collection: nil, coverAsset: nil, photoCount: summary.photos, videoCount: summary.videos,
+                    latestModificationDate: summary.latest, filesystemAlbum: filesystemAlbum)
+                albums[index] = updated
+                if selectedAlbum?.id == album.id { selectedAlbum = updated }
+            }
+            if selectedAlbum?.id == album.id {
+                let current = Set(records.map(\.id))
+                let removed = Set(indexedFilesystemRecords.map(\.id)).subtracting(current)
+                if !removed.isEmpty {
+                    NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems, object: nil,
+                        userInfo: ["sourceIdentifierSet": removed])
+                }
+                indexedFilesystemAlbumID = filesystemAlbum.id
+                indexedFilesystemRecords = records
+                await refreshCurrentAlbum(keepingSelection: true, showSortingProgress: false)
+            } else {
+                objectWillChange.send()
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            if selectedAlbum?.id == album.id {
+                let ids = Set(currentFilesystemRecords.map(\.id))
+                NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+                    object: nil, userInfo: ["sourceIdentifierSet": ids])
+                indexedFilesystemAlbumID = nil
+                indexedFilesystemRecords.removeAll()
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func importSharpScene(_ url: URL) async throws {
+        _ = try await GalleryFilesystemAlbumService.shared.importScene(url)
+        await loadAlbums(refreshSelectedAlbumAssets: false)
+        if let album = albums.first(where: { $0.filesystemAlbum?.isBuiltInPreCooked == true }) {
+            await openAlbum(album)
+        }
+    }
+
+    func deleteFilesystemItems(_ records: [GalleryFilesystemMediaRecord]) async throws {
+        guard !records.isEmpty else { return }
+        var removed = Set<String>()
+        var failures: [String] = []
+        for record in records {
+            do {
+                try await GalleryFilesystemAlbumService.shared.delete(record)
+                removed.insert(record.id)
+            } catch {
+                failures.append("\(record.filename): \(error.localizedDescription)")
+            }
+        }
+        guard !removed.isEmpty else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "\n")])
+        }
+        indexedFilesystemRecords.removeAll { removed.contains($0.id) }
+        if let id = indexedFilesystemAlbumID {
+            filesystemAlbumSummaries[id] = filesystemSummary(indexedFilesystemRecords)
+        }
+        currentFilesystemRecords.removeAll { removed.contains($0.id) }
+        totalAssetCount = nativeAssetCount + currentVaultDisplayIndex.count + currentFilesystemRecords.count
+        visibleAssetCount = min(visibleAssetCount, totalAssetCount)
+        clearSelection(silent: true)
+        viewerSnapshotID = UUID()
+        pendingDisplayIndexDirty = true
+        NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+            object: nil, userInfo: ["sourceIdentifierSet": removed])
+        if let id = indexedFilesystemAlbumID, let album = albums.first(where: { $0.filesystemAlbum?.id == id }) {
+            await refreshFilesystemAlbum(album)
+        }
+        if failures.isEmpty {
+            showToast(.success, "Moved \(removed.count) item\(removed.count == 1 ? "" : "s") to Trash")
+        } else {
+            errorMessage = failures.joined(separator: "\n")
+        }
+    }
+
+    private func loadFilesystemAlbums() async throws -> [GalleryAlbum] {
+        let stored = try await GalleryFilesystemAlbumService.shared.albums()
+        var result: [GalleryAlbum] = []
+        for album in stored {
+            let summary = album.isAvailable ? filesystemAlbumSummaries[album.id] : nil
+            let photos = summary?.photos ?? 0
+            let videos = summary?.videos ?? 0
+            result.append(GalleryAlbum(id: "filesystem.album.\(album.id.uuidString)", title: album.name,
+                assetCount: summary?.total ?? 0, collection: nil, coverAsset: nil, photoCount: photos,
+                videoCount: videos, latestModificationDate: summary?.latest,
+                filesystemAlbum: album))
+        }
+        return result
+    }
+
+    private func filesystemSummary(_ records: [GalleryFilesystemMediaRecord]) -> (total: Int, photos: Int, videos: Int, latest: Date?) {
+        (records.count, records.filter { $0.mediaKind == .photo }.count,
+         records.filter { $0.mediaKind == .video }.count, records.map(\.modificationDate).max())
     }
 
     func canDeleteAlbum(_ album: GalleryAlbum) -> Bool {
@@ -1201,6 +1393,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
 
     var browsableAlbums: [GalleryAlbum] {
         albums.filter { album in
+            if album.filesystemAlbum != nil { return true }
             let vaultIsOpen = GalleryVaultService.shared.isUnlocked
             if vaultIsOpen && vaultIndex.containsOnlyBinnedItems(in: album) { return false }
             return vaultIsOpen || album.visibleWithLockedVault(emptyAlbumIDs: GalleryVirtualLibraryIndex.shared.emptyAlbumIDs)
@@ -1229,7 +1422,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
 
     func isAlbumHidden(_ album: GalleryAlbum) -> Bool {
-        guard album.virtualScope == nil else { return false }
+        guard album.filesystemAlbum == nil, album.virtualScope == nil else { return false }
         let counts = vaultIndex.counts(for: album.id)
         return visibilityPreferences.isHidden(albumID: album.id, assetCount: album.assetCount + counts.photos + counts.videos)
     }
@@ -1239,6 +1432,19 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
 
     private func displayCount(for album: GalleryAlbum) -> GalleryAlbum {
+        if album.filesystemAlbum != nil {
+            let summary = filesystemAlbumSummaries[album.filesystemAlbum!.id]
+            let photos = summary?.photos ?? 0
+            let videos = summary?.videos ?? 0
+            let count = switch mediaFilter {
+            case .all: summary?.total ?? 0
+            case .photos: photos
+            case .videos: videos
+            }
+            return GalleryAlbum(id: album.id, title: album.title, assetCount: count, collection: nil,
+                coverAsset: nil, virtualScope: nil, photoCount: photos, videoCount: videos,
+                latestModificationDate: summary?.latest, filesystemAlbum: album.filesystemAlbum)
+        }
         let vaultCounts = isRecycleBin(album: album) ? vaultIndex.recycleBinCounts : vaultIndex.counts(for: album.id)
         let count: Int
         switch mediaFilter {
@@ -1255,7 +1461,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
             virtualScope: album.virtualScope,
             photoCount: album.photoCount + vaultCounts.photos,
             videoCount: album.videoCount + vaultCounts.videos,
-            latestModificationDate: album.latestModificationDate
+            latestModificationDate: album.latestModificationDate,
+            filesystemAlbum: album.filesystemAlbum
         )
     }
 
@@ -1419,13 +1626,19 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
             return nameSortAscending
         case .date:
             return dateSortAscending
+        case .size:
+            return sizeSortAscending
         case .photosOrder, .random:
             return true
         }
     }
 
     var supportsAssetSortDirection: Bool {
-        assetSortMode == .name || assetSortMode == .date
+        assetSortMode == .name || assetSortMode == .date || assetSortMode == .size
+    }
+
+    var availableAssetSortModes: [GalleryAssetSortMode] {
+        selectedAlbum?.filesystemAlbum == nil ? GalleryAssetSortMode.allCases.filter { $0 != .size } : GalleryAssetSortMode.allCases
     }
 
     func hideAlbums(withIDs albumIDs: Set<String>) {
@@ -1448,6 +1661,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
 
     func setAssetSortMode(_ mode: GalleryAssetSortMode) async {
+        guard mode != .size || selectedAlbum?.filesystemAlbum != nil else { return }
         guard mode != assetSortMode else {
             if mode == .random { reshuffleAssets() }
             return
@@ -1465,6 +1679,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
             nameSortAscending.toggle()
         case .date:
             dateSortAscending.toggle()
+        case .size:
+            sizeSortAscending.toggle()
         case .photosOrder, .random:
             return
         }
@@ -1475,6 +1691,14 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
 
     func reshuffleAssets() {
+        if selectedAlbum?.filesystemAlbum != nil, assetSortMode == .random {
+            vaultShuffleSeed = UUID()
+            setCurrentFilesystemRecords(sortFilesystemRecords(currentFilesystemRecords))
+            clearSelection(silent: true)
+            selectionFeedbackSignal += 1
+            showToast(.info, "Random order reshuffled")
+            return
+        }
         guard assetSortMode == .random, assetFetchResult != nil, let assetDisplayOrder else { return }
 
         self.assetDisplayOrder = assetDisplayOrder.shuffled()
@@ -1515,7 +1739,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         #endif
         invalidateMediaSearchCache()
         let previousAlbum = selectedAlbum
-        albums.removeAll()
+        let filesystemAlbums = albums.filter { $0.filesystemAlbum != nil }
+        albums = filesystemAlbums
         assetFetchResult = nil
         assetDisplayOrder = nil
         assetScopeIndexes = nil
@@ -1529,7 +1754,15 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         pendingAlbumOpenIntent = nil
         pendingAssetRefreshAuthority = nil
         pendingAlbumRemovalWarning = nil
-        if let album = previousAlbum,
+        if let album = previousAlbum, album.filesystemAlbum != nil,
+           let current = filesystemAlbums.first(where: { $0.id == album.id }) {
+            selectedAlbum = current
+            assetFetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [], options: nil)
+            assetFetchAlbumID = album.id
+            assetDisplayOrder = []
+            totalAssetCount = currentFilesystemRecords.count
+            visibleAssetCount = GalleryPagingPolicy.visibleCount(current: 0, total: totalAssetCount, resetsForNewAlbum: true)
+        } else if let album = previousAlbum,
            album.virtualScope != nil || vaultIndex.albumTitles[album.id] != nil {
             let title = vaultIndex.albumTitles[album.id] ?? album.title
             selectedAlbum = GalleryAlbum(id: album.id, title: title, assetCount: 0,
@@ -1553,9 +1786,39 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         }
     }
 
+    private func includingVaultAlbums(_ base: [GalleryAlbum]) -> [GalleryAlbum] {
+        var combined = base
+        let ids = Set(base.map(\.id))
+        for (id, title) in vaultIndex.albumTitles where !ids.contains(id) {
+            combined.append(GalleryAlbum(id: id, title: title, assetCount: 0, collection: nil,
+                coverAsset: nil, photoCount: 0, videoCount: 0))
+        }
+        return sortedAlbums(combined)
+    }
+
     func loadAlbums(refreshSelectedAlbumAssets: Bool = true) async {
         Task { await GalleryVirtualLibraryIndex.shared.refreshAlbumEmptiness() }
-        guard hasPhotoAccess else { return }
+        let filesystemAlbums: [GalleryAlbum]
+        do { filesystemAlbums = try await loadFilesystemAlbums() }
+        catch {
+            errorMessage = error.localizedDescription
+            filesystemAlbums = albums.filter { $0.filesystemAlbum != nil }
+        }
+        guard hasPhotoAccess else {
+            albums = includingVaultAlbums(filesystemAlbums)
+            isLoadingAlbums = false
+            albumIndexingMessage = nil
+            if let selectedAlbum, let refreshed = albums.first(where: { $0.id == selectedAlbum.id }) {
+                self.selectedAlbum = refreshed
+                if refreshSelectedAlbumAssets {
+                    if refreshed.filesystemAlbum != nil { await refreshFilesystemAlbum(refreshed) }
+                    else { await refreshCurrentAlbum(keepingSelection: false, showSortingProgress: false) }
+                }
+            } else if selectedAlbum != nil {
+                closeAlbum()
+            }
+            return
+        }
         Task { @MainActor [weak self] in await self?.warmVirtualLibraryIndex() }
 
         let generation = UUID()
@@ -1610,12 +1873,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
             }
         }
 
-        let nativeIDs = Set(loadedAlbums.map(\.id))
-        for (id, title) in vaultIndex.albumTitles where !nativeIDs.contains(id) {
-            loadedAlbums.append(GalleryAlbum(id: id, title: title, assetCount: 0, collection: nil,
-                coverAsset: nil, photoCount: 0, videoCount: 0))
-        }
-        let sortedSnapshot = sortedAlbums(loadedAlbums)
+        let sortedSnapshot = includingVaultAlbums(loadedAlbums + filesystemAlbums)
         guard
             run.canCommit(
                 currentGeneration: albumLoadGeneration,
@@ -1665,7 +1923,11 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
                     showToast(.warning, "The album changed outside Gallery.")
                 }
             } else if commitActions.shouldRefreshAssets {
-                await refreshCurrentAlbum(keepingSelection: false, showSortingProgress: false)
+                if let refreshedSelection, refreshedSelection.filesystemAlbum != nil {
+                    await refreshFilesystemAlbum(refreshedSelection)
+                } else {
+                    await refreshCurrentAlbum(keepingSelection: false, showSortingProgress: false)
+                }
             }
         }
     }
@@ -1682,11 +1944,18 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         assetDisplayOrder = nil
         pendingDisplayIndexDirty = true
         clearCurrentVaultRecords()
+        setCurrentFilesystemRecords([])
         totalAssetCount = 0
         visibleAssetCount = 0
         isSortingAssets = false
         sortingMessage = nil
+        indexedFilesystemAlbumID = nil
+        indexedFilesystemRecords.removeAll()
         selectedAlbum = album
+        if album.filesystemAlbum == nil, assetSortMode == .size {
+            assetSortMode = .photosOrder
+            persistAssetSortPreferences()
+        }
         if let scope = album.virtualScope {
             librarySection = switch scope {
             case .photos: .photos
@@ -1732,6 +2001,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         assetDisplayOrder = nil
         pendingDisplayIndexDirty = true
         clearCurrentVaultRecords()
+        setCurrentFilesystemRecords([])
         totalAssetCount = 0
         visibleAssetCount = 0
         isSortingAssets = false
@@ -1758,6 +2028,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         }
         return GalleryViewerSnapshot(id: viewerSnapshotID, album: album, fetch: fetch, displayOrder: assetDisplayOrder,
             committedNativeRemovals: committedNativeRemovals, vaultRecords: liveVaultRecords,
+            filesystemRecords: currentFilesystemRecords,
             mediaFilter: mediaFilter, mediaSearch: mediaSearchQuery,
             vaultSort: assetSortMode, vaultSortAscending: assetSortAscending, vaultShuffleSeed: vaultShuffleSeed)
     }
@@ -1782,9 +2053,14 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         guard let snapshotIndex = viewerIndex(forDisplayIndex: index), snapshotIndex < backingTotalAssetCount else { return nil }
         if snapshotIndex < nativeAssetCount { return assetAtSnapshotIndex(snapshotIndex).map(GalleryMediaItem.photos) }
         let vaultPosition = snapshotIndex - nativeAssetCount
-        guard let offset = currentVaultDisplayIndex.index(at: vaultPosition),
-              currentVaultRecords.indices.contains(offset) else { return nil }
-        return .vault(currentVaultRecords[offset])
+        if vaultPosition < currentVaultDisplayIndex.count {
+            guard let offset = currentVaultDisplayIndex.index(at: vaultPosition),
+                  currentVaultRecords.indices.contains(offset) else { return nil }
+            return .vault(currentVaultRecords[offset])
+        }
+        let filesystemPosition = vaultPosition - currentVaultDisplayIndex.count
+        guard currentFilesystemRecords.indices.contains(filesystemPosition) else { return nil }
+        return .filesystem(currentFilesystemRecords[filesystemPosition])
     }
 
     func asset(at index: Int) -> PHAsset? {
@@ -2375,6 +2651,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         defaults.set(assetSortMode.rawValue, forKey: Self.assetSortModeDefaultsKey)
         defaults.set(nameSortAscending, forKey: Self.nameSortAscendingDefaultsKey)
         defaults.set(dateSortAscending, forKey: Self.dateSortAscendingDefaultsKey)
+        defaults.set(sizeSortAscending, forKey: Self.sizeSortAscendingDefaultsKey)
     }
 
     private func makeAlbum(from collection: PHAssetCollection) -> GalleryAlbum {
@@ -2565,6 +2842,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         let retainedSelection = keepingSelection
             ? Set(selectedIndexes.compactMap { asset(at: $0)?.localIdentifier }) : []
         let retainedAnchor = keepingSelection ? rangeAnchorIndex.flatMap { asset(at: $0)?.localIdentifier } : nil
+        let retainedFilesystemSelection = keepingSelection
+            ? Set(selectedIndexes.compactMap { mediaItem(at: $0)?.filesystemRecord?.id }) : []
         let generation = UUID()
         let selectionGeneration = albumSelectionGeneration
         let externalRefreshAuthority = pendingAssetRefreshAuthority.flatMap { authority in
@@ -2578,6 +2857,63 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         sortingMessage = showSortingProgress
             ? "Applying \(assetSortMode.title) order..."
             : nil
+
+        if let filesystemAlbum = selectedAlbum.filesystemAlbum {
+            do {
+                let records: [GalleryFilesystemMediaRecord]
+                if indexedFilesystemAlbumID == filesystemAlbum.id {
+                    records = indexedFilesystemRecords
+                } else {
+                    records = try await GalleryFilesystemAlbumService.shared.records(in: filesystemAlbum.id)
+                }
+                guard assetLoadGeneration == generation,
+                      self.selectedAlbum?.id == selectedAlbum.id,
+                      albumSelectionGeneration == selectionGeneration else { return }
+                indexedFilesystemAlbumID = filesystemAlbum.id
+                indexedFilesystemRecords = records
+                filesystemAlbumSummaries[filesystemAlbum.id] = filesystemSummary(records)
+                let query = mediaSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                let filtered = records.filter { record in
+                    let kindMatches = mediaFilter == .all
+                        || (mediaFilter == .photos && record.mediaKind == .photo)
+                        || (mediaFilter == .videos && record.mediaKind == .video)
+                    return kindMatches && (query.isEmpty || record.filename.range(of: query,
+                        options: [.caseInsensitive, .diacriticInsensitive]) != nil)
+                }
+                let ordered = sortFilesystemRecords(filtered)
+                let emptyFetch = PHAsset.fetchAssets(withLocalIdentifiers: [], options: nil)
+                assetFetchResult = emptyFetch
+                assetFetchAlbumID = selectedAlbum.id
+                assetScopeIndexes = []
+                assetDisplayOrder = []
+                setCurrentVaultRecords([], album: selectedAlbum)
+                setCurrentFilesystemRecords(ordered)
+                totalAssetCount = ordered.count
+                visibleAssetCount = GalleryPagingPolicy.visibleCount(current: visibleAssetCount,
+                    total: totalAssetCount, resetsForNewAlbum: resetPaging)
+                if keepingSelection {
+                    selectedIndexes = IndexSet(ordered.enumerated().compactMap { retainedFilesystemSelection.contains($0.element.id) ? $0.offset : nil })
+                    rangeAnchorIndex = selectedIndexes.first
+                } else {
+                    clearSelection(silent: true)
+                }
+                isLoadingAlbum = false
+                isSortingAssets = false
+                sortingMessage = nil
+                assetLoadingMessage = nil
+            } catch {
+                guard assetLoadGeneration == generation else { return }
+                setCurrentFilesystemRecords([])
+                totalAssetCount = 0
+                visibleAssetCount = 0
+                isLoadingAlbum = false
+                isSortingAssets = false
+                sortingMessage = nil
+                assetLoadingMessage = nil
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
 
         let scopedIndexes: [Int]?
         let fetchResult: PHFetchResult<PHAsset>
@@ -2695,6 +3031,31 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         }
     }
 
+    private func sortFilesystemRecords(_ records: [GalleryFilesystemMediaRecord]) -> [GalleryFilesystemMediaRecord] {
+        records.sorted { left, right in
+            switch assetSortMode {
+            case .name:
+                let order = left.filename.localizedStandardCompare(right.filename)
+                if order != .orderedSame { return nameSortAscending ? order == .orderedAscending : order == .orderedDescending }
+            case .date:
+                if left.creationDate != right.creationDate {
+                    return dateSortAscending ? left.creationDate < right.creationDate : left.creationDate > right.creationDate
+                }
+            case .size:
+                if left.fileSize != right.fileSize { return sizeSortAscending ? left.fileSize < right.fileSize : left.fileSize > right.fileSize }
+            case .random:
+                var leftHasher = Hasher(), rightHasher = Hasher()
+                leftHasher.combine(vaultShuffleSeed); leftHasher.combine(left.id)
+                rightHasher.combine(vaultShuffleSeed); rightHasher.combine(right.id)
+                let a = leftHasher.finalize(), b = rightHasher.finalize()
+                if a != b { return a < b }
+            case .photosOrder:
+                if left.creationDate != right.creationDate { return left.creationDate > right.creationDate }
+            }
+            return left.id < right.id
+        }
+    }
+
     private func indexesMatchingMediaSearch(
         query: String,
         albumID: String,
@@ -2805,10 +3166,14 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
                         return ascending ? result == .orderedAscending : result == .orderedDescending
                     }.map(\.index)
                 }.value
+            case .size:
+                return nil
             }
         }
         switch assetSortMode {
         case .photosOrder, .date:
+            return nil
+        case .size:
             return nil
         case .random:
             return Array(0..<fetchResult.count).shuffled()

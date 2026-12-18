@@ -8,7 +8,7 @@ struct GalleryVaultTransferOutcome: Sendable { let deleted: Int }
     static let shared = GalleryMoveHistory()
     func recordSuccessfulVaultMove(to: String) {}
 }
-enum GalleryMediaItem { case photos(PHAsset), vault(GalleryVaultRecord) }
+enum GalleryMediaItem { case photos(PHAsset), vault(GalleryVaultRecord), filesystem }
 nonisolated enum GalleryVaultMutation: Sendable {
     case recycle(UUID), putBack(UUID), delete(UUID), move(UUID, sourceAlbumID: String?, destination: GalleryVaultAlbum)
     var id: UUID { switch self { case .recycle(let id), .putBack(let id), .delete(let id), .move(let id, _, _): id } }

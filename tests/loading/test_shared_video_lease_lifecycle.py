@@ -13,6 +13,7 @@ def block(marker):
 parts=[block(m) for m in ['private final class GalleryPreparedVideo', '    private final class WeakVideo', '    func preparedVideo(for asset:', '    private func rememberVideo(']]
 code='''
 import Foundation
+final class GalleryFilesystemLease {}
 class AVAsset {}
 enum GalleryMediaError: Error { case videoPrerollFailed }
 final class GalleryPrerollCompletion {

@@ -129,6 +129,9 @@ final class GalleryDeleteQueue: ObservableObject {
 
     func enqueueRecycle(item: GalleryMediaItem, sourceAlbumID: String?, sessionID: UUID? = nil) {
         switch item {
+        case .filesystem:
+            // File mutations use the folder service and never enter the Photos/vault queue.
+            return
         case .photos(let asset):
             enqueue(.init(target: .photos(asset.localIdentifier, sourceAlbumID: sourceAlbumID),
                 action: .recycle, sessionID: sessionID), asset: asset)
@@ -157,6 +160,9 @@ final class GalleryDeleteQueue: ObservableObject {
     func enqueueMove(item: GalleryMediaItem, sourceAlbumID: String?, sessionID: UUID,
                      action: GalleryDeleteAction, vaultDestination: GalleryVaultAlbum? = nil) {
         switch item {
+        case .filesystem:
+            // File mutations use the folder service and never enter the Photos/vault queue.
+            return
         case .photos(let asset):
             enqueue(.init(target: .photos(asset.localIdentifier, sourceAlbumID: sourceAlbumID),
                           action: action, sessionID: sessionID), asset: asset, vaultDestination: vaultDestination)
