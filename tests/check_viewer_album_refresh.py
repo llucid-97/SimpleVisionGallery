@@ -39,6 +39,7 @@ enum GalleryRecycleBin { static func isRecycleBin(_ album: GalleryAlbum) -> Bool
 final class PHFetchOptions { var predicate: NSPredicate? }
 enum PHAssetMediaType: Int { case image = 1, video = 2 }
 struct GalleryVirtualScope: Hashable {}
+struct GalleryFilesystemAlbum: Hashable {}
 struct FetchResult { let count: Int }
 final class PHAsset {
     static var countQueries = 0

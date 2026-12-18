@@ -78,6 +78,7 @@ final class Entity {
 enum FakeStatus: Equatable { case unknown, readyToPlay, failed }
 enum GalleryMediaError: Error { case videoPrerollFailed }
 
+final class GalleryFilesystemLease {}
 final class AVAsset {
     var itemReadyDelay: UInt64?
     var playerReadyDelay: UInt64?

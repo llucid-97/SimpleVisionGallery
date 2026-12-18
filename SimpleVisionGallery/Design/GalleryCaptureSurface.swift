@@ -163,7 +163,7 @@ struct CaptureSurface: View {
             openAlbum: { _ in }, renameAlbum: { _ in }, deleteAlbum: { _ in }, toggleVisibility: { _ in },
             moveAlbumToVault: { _ in }, restoreAlbumFromVault: { _ in }, selectSection: { _ in },
             reorderAlbumID: nil, beginReordering: { _ in }, cancelReordering: {}, reorderAlbum: { _, _, _ in },
-            showSettings: {}, showVault: {}
+            showSettings: {}, showVault: {}, addFolder: {}, importScene: {}, relinkFolder: { _ in }, removeFolder: { _ in }
         )
     }
 

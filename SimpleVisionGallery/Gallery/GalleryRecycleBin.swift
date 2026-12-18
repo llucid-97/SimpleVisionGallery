@@ -8,7 +8,7 @@ enum GalleryRecycleBin {
     nonisolated static let title = "Recycle Bin"
 
     static func isRecycleBin(_ album: GalleryAlbum) -> Bool {
-        isRecycleBinTitle(album.title)
+        album.filesystemAlbum == nil && isRecycleBinTitle(album.title)
     }
 
     nonisolated static func isRecycleBinTitle(_ title: String?) -> Bool {
