@@ -63,9 +63,9 @@ The incoming Share extension accepts supported photo and video representations a
 
 ## SHARP portal preparation
 
-The most recently active viewer sets the order. Once the current item loads, prepare the current photo, then the first photo ahead, then the first behind within the viewer’s configured windows. Skip videos and duplicate sources. Fill two slots in that order, using the previous photo when a slot remains. An open inline portal allows one adjacent photo, forward first. Swiping preserves a matching pass. A tap joins it or uses the baked asset directly, with no second prediction or bake. Cancel and drain stale work before starting another pass. Never schedule ERP automatically.
+The most recently active viewer sets the order. Once the current item loads, prepare the current photo, then the first photo ahead, then the first behind within the viewer’s configured windows. Skip videos and duplicate sources. Fill two slots in that order, using the previous photo when a slot remains. An open inline portal allows one adjacent photo, forward first. A new viewer opens photos in SHARP when the experiment is on. Swiping while SHARP is selected uses a cached portal or joins a matching pass, with the original visible while a portal prepares. Choosing Original keeps the viewer in mono across swipes. A cache hit preserves useful neighbor work. Cancel and drain stale work before starting another pass. Never schedule ERP automatically.
 
-Use one converter and one prediction or bake at a time across the app. Decode at full resolution and keep all splats. Bake directly into a `PortalLayerAsset`, then release the cloud and temporary renderer. The shared in-memory LRU holds at most two assets and 320 MiB total by `estimatedBytes`. A single asset may exceed 160 MiB. The displayed portal remains usable even if it cannot fit in cache. Invalidate affected assets and work on vault lock, hide, removal, revision change or Photos access loss.
+Use one converter and one prediction or bake at a time across the app. Decode at full resolution and keep all splats. Reuse one baker for 2D conversions, and release it on disable, memory warning or last viewer exit. Bake directly into a `PortalLayerAsset` with a compact sRGB atlas and a minimum page alpha of 1/255. The shared in-memory LRU holds at most two assets and 768 MiB total by `estimatedBytes`. The displayed portal remains usable even if it cannot fit in cache. Invalidate affected assets and work on vault lock, hide, removal, revision change or Photos access loss.
 
 Cache a small, blurred, edge-clamped backdrop with each 2D portal. Reuse the oriented decode and count the backdrop against the byte limit. Fade only the outer 4% on each side into the backdrop. Keep the central 92% × 92% unchanged. If the backdrop is unavailable, show the original layers without fading.
 
@@ -75,7 +75,7 @@ Keep the FP16 model warm after 2D preparation finishes while SHARP has an active
 - ERP starts. Release the warm model before ERP, then unload again after the last crop, before merge. Keep it unloaded throughout immersive presentation.
 - Compare Apple starts. Finish unloading before requesting the Apple scene. Wait for comparison cleanup before resuming.
 - Experimental SHARP turns off. Empty the cache and finish inline cleanup before restoring the saved Apple setting.
-- A memory warning arrives. Drop cached entries and pending demand. Keep the foreground portal and any work preparing it alive. Pause neighbor prediction until the portal upload finishes.
+- A memory warning arrives. Drop cached entries and pending demand. Keep the foreground portal and any work preparing it alive. Resume on navigation or after the viewer settles, once model unload and portal upload finish.
 
 ## Scripted transition coverage
 
@@ -88,7 +88,7 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | Preparing → foreground promotion → rapid next/cancel | Join wanted work; cancel only work with no consumers; foreground is not starved. |
 | One window → two windows → close/background/resume either | Shared request remains live for remaining consumers; fair budgets recover; resumed demand runs. |
 | Show/dismiss More, Move or Settings; toggle Original/Scene | Covering a surface does not kill preparation; scene/original identity stays correct. |
-| Experimental SHARP off → on → off | Original photos and video preloading while on. Turning it off restores the prior Apple Spatial Scene preference and lookahead. |
+| Experimental SHARP off → on → off | SHARP intent defaults on in a new viewer when the experiment is enabled. Turning it off clears that intent and restores the prior Apple Spatial Scene preference and lookahead. |
 | SHARP tap → show or close inline | Use the baked layers in a rounded RealityView portal inside the photo window. Check the center stays sharp and leaning sideways reveals blurred edge colors. Original releases the live presentation. Compare Apple keeps the same photo and returns to the baked portal. |
 | ERP menu → generate → open → close or retry | Treat as 180° Equirectangular (ERP) remains the CompositorServices `ImmersiveSpace` path using `.immersive`, `maxSplats: nil`, and the floating Scale / Distance / Recenter / Compare Apple / Close controls. Use the 19-view high_ppd rig with 48° crops. Cache at most two ERP scenes within 1 GiB total, keyed by preset. The prior session stops and drains before the next model load. Speculative media work pauses during SHARP and resumes on dismissal. The model unloads before rendering, and ERP removes its crop spool after merging. |
 | SHARP enabled → swipe, compare, pause or evict | Check the order, promotion, byte and entry limits, privacy invalidation and five unload transitions above. Verify a cache hit skips prediction and baking. Measure tap to visible pixels on hardware against the under-16 ms target. |
