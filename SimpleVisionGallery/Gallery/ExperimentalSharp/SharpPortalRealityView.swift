@@ -291,8 +291,8 @@ struct SharpPortalRealityView: View {
         case .rgba16Float, .rgba8Unorm:
             outputFormat = source.pixelFormat
         case .rgba8Unorm_srgb:
-            // Metal converts sRGB reads to linear values. Store straight alpha
-            // in a linear writable texture, since sRGB cannot be shader-written.
+            // Metal decodes RGB on read and leaves alpha linear. Keep the
+            // straight-alpha texture linear through TextureResource and UnlitMaterial.
             outputFormat = .rgba8Unorm
         default:
             throw PortalViewError.unsupportedAtlas

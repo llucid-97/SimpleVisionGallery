@@ -11,6 +11,7 @@ import Observation
 @preconcurrency import Photos
 import SplatCore
 import SwiftUI
+import Synchronization
 import UIKit
 
 struct BakedSharpPortal: Sendable {
@@ -19,6 +20,7 @@ struct BakedSharpPortal: Sendable {
     let backdropImage: CGImage?
 
     var estimatedBytes: Int {
+        // The package counts the actual Metal allocation for the atlas format.
         asset.estimatedBytes + (backdropImage.map { $0.bytesPerRow * $0.height } ?? 0)
     }
 }
@@ -49,8 +51,10 @@ enum ExperimentalSharpDiagnostics {
     // Only accessed on the logging queue. Reset the previous process's log on first write.
     nonisolated(unsafe) private static var didWrite = false
 
-    nonisolated static func elapsed(since start: ContinuousClock.Instant) -> Double {
-        let parts = (ContinuousClock.now - start).components
+    nonisolated static func elapsed(
+        since start: ContinuousClock.Instant, until end: ContinuousClock.Instant = .now
+    ) -> Double {
+        let parts = (end - start).components
         return Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
     }
 
@@ -161,9 +165,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private static let cacheByteLimit = 1024 * 1024 * 1024
     private static let cacheEntryLimit = 2
     private static let portalAssetLimit = 2
-    private static let portalByteLimit = 320 * 1024 * 1024
+    private static let portalByteLimit = 768 * 1024 * 1024
 
     private let converter = SharpImageConverter()
+    private var portalBaker: SplatPortalBaker?
     private var cache: [CacheKey: CachedScene] = [:]
     private var usageOrder: [CacheKey] = []
     private var portalAssetCache: [CacheKey: BakedSharpPortal] = [:]
@@ -356,6 +361,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         prefetchOwners.removeAll { $0 == owner }
         if inlinePortalOwner == owner { closeInlinePortal(owner: owner) }
         if activeViewers.remove(owner) != nil, activeViewerCount == 0 {
+            portalBaker = nil
             work?.cancel()
             unloadAfterPrefetch()
         } else {
@@ -408,6 +414,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func discardLookahead(preservingForeground: Bool = false) {
+        portalBaker = nil
         readyViewers.removeAll()
         prefetchDemand.removeAll()
         prefetchOwners.removeAll()
@@ -913,11 +920,11 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
         status = "Reading photo…"
         do {
-            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+            let image = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete])
-            let url = try await Self.generateERP(image: input.image, model: model, directory: request.directory,
+            let url = try await Self.generateERP(image: image, model: model, directory: request.directory,
                                                 preset: key.preset, converter: converter, progress: progress)
             try Task.checkCancellation()
             try verifyAccess(to: key.source)
@@ -929,9 +936,27 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
     }
 
+    private func getPortalBaker(retainingFor epoch: Int) async throws -> SplatPortalBaker {
+        if let portalBaker { return portalBaker }
+        let baker = try await Self.makePortalBaker()
+        try Task.checkCancellation()
+        // A memory warning may let foreground work finish without retaining its baker.
+        if epoch == portalCacheEpoch { portalBaker = baker }
+        return baker
+    }
+
+    @concurrent
+    nonisolated private static func makePortalBaker() async throws -> SplatPortalBaker {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw GenerationError.portalUnavailable
+        }
+        return try SplatPortalBaker(device: device, commandQueue: queue)
+    }
+
     private func convertPortal(item: GalleryMediaItem, source: Source, model: URL,
                                conversionID: Int) async throws -> BakedSharpPortal {
         let start = ContinuousClock.now
+        let epoch = portalCacheEpoch
         var stages = ExperimentalSharpDiagnostics.Stages()
         var result = ExperimentalSharpDiagnostics.Result.cancelled
         var estimatedBytes = 0
@@ -943,7 +968,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         do {
             try Task.checkCancellation()
             try verifyAccess(to: source)
-            let input: (image: CGImage, focalLengthPx: Float)
+            let image: CGImage
             do {
                 let data: Data
                 do {
@@ -953,30 +978,42 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 }
                 let decodeStart = ContinuousClock.now
                 defer { stages.imgDecodeMs = ExperimentalSharpDiagnostics.elapsed(since: decodeStart) }
-                input = try await Self.decode(data: data)
+                image = try await Self.decode(data: data)
             }
             try Task.checkCancellation()
+            let baker = try await getPortalBaker(retainingFor: epoch)
             guard Self.prefetchEnabled, activeViewerCount > 0, Self.findModel().url == model,
                   comparisonOwner == nil, state == nil else { throw CancellationError() }
-            let cloud: SharpGaussianCloud
+            try verifyAccess(to: source)
+            let options = PortalLayerOptions(colorFormat: .rgba8UnormSRGB, minimumPageAlpha: 1.0 / 255.0)
+            let asset: PortalLayerAsset
             do {
                 let convertStart = ContinuousClock.now
-                defer { stages.convertMs = ExperimentalSharpDiagnostics.elapsed(since: convertStart) }
-                cloud = try await converter.convertToCloud(
-                    cgImage: input.image, focalLengthPx: input.focalLengthPx, sourceImage: "photo",
-                    modelURL: model, keepModelLoaded: true
-                )
+                let bakeTiming = Mutex<(start: ContinuousClock.Instant?, end: ContinuousClock.Instant?)>((nil, nil))
+                defer {
+                    let bake = bakeTiming.withLock { $0 }
+                    let end = bake.end ?? .now
+                    stages.convertMs = ExperimentalSharpDiagnostics.elapsed(since: convertStart, until: bake.start ?? end)
+                    if let start = bake.start {
+                        stages.bakeMs = ExperimentalSharpDiagnostics.elapsed(since: start, until: end)
+                    }
+                }
+                asset = try await converter.convertToPortalLayers(
+                    cgImage: image, focalLengthPx: nil, sourceImage: "photo",
+                    modelURL: model, baker: baker, options: options, keepModelLoaded: true
+                ) { stage in
+                    // The pinned API reports both boundaries synchronously.
+                    switch stage {
+                    case "Baking portal layers": bakeTiming.withLock { $0.start = .now }
+                    case "Conversion complete": bakeTiming.withLock { $0.end = .now }
+                    default: break
+                    }
+                }
             }
             try Task.checkCancellation()
             try verifyAccess(to: source)
-            guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
-                throw GenerationError.portalUnavailable
-            }
-            let backdrop = await Self.makeBackdrop(from: input.image)
+            let backdrop = await Self.makeBackdrop(from: image)
             try Task.checkCancellation()
-            let bakeStart = ContinuousClock.now
-            defer { stages.bakeMs = ExperimentalSharpDiagnostics.elapsed(since: bakeStart) }
-            let asset = try await SplatSceneRenderer.makePortalLayers(cloud: cloud, device: device, commandQueue: queue)
             let portal = BakedSharpPortal(conversionID: conversionID, asset: asset, backdropImage: backdrop)
             estimatedBytes = portal.estimatedBytes
             result = .success
@@ -1173,7 +1210,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     @concurrent
-    nonisolated private static func decode(data: Data) async throws -> (image: CGImage, focalLengthPx: Float) {
+    nonisolated private static func decode(data: Data) async throws -> CGImage {
         try autoreleasepool {
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 throw GenerationError.invalidImage
@@ -1199,15 +1236,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 throw GenerationError.invalidImage
             }
 
-            let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
-            let focal35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
-            let focal = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
-            let cameraFocal = focal.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 30
-            // Match SharpImageInput's 35 mm equivalent rule, in the decoded image's pixels.
-            let equivalent = focal35.flatMap { $0.isFinite && $0 >= 1 ? $0 : nil }
-                ?? (cameraFocal < 10 ? cameraFocal * 8.4 : cameraFocal)
-            let focalPixels = equivalent * hypot(Double(image.width), Double(image.height)) / hypot(36, 24)
-            return (image, Float(focalPixels))
+            return image
         }
     }
 
