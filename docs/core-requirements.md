@@ -71,11 +71,27 @@ Cache a small, blurred, edge-clamped backdrop with each 2D portal. Reuse the ori
 
 Keep the FP16 model warm after 2D preparation finishes while SHARP has an active viewer. Stop lookahead and unload the model at each of these transitions.
 
-- The last active viewer closes or leaves the active scene.
-- ERP starts. Release the warm model before ERP, then unload again after the last crop, before merge. Keep it unloaded throughout immersive presentation.
+- The last active viewer closes or leaves the active scene. Brief inactivity stops 2D lookahead but lets a foreground ERP run continue. Cancel generation when its window enters the background or disappears.
+- ERP starts. Drop cached 2D portal assets and the baker, invalidate pending cache admissions, and keep viewer demand for when ERP closes. Release the warm model before ERP, then unload again after the last crop and before merge, or as the crop loop exits on error or cancellation. Keep it unloaded throughout immersive presentation.
 - Compare Apple starts. Finish unloading before requesting the Apple scene. Wait for comparison cleanup before resuming.
 - Experimental SHARP turns off. Empty the cache and finish inline cleanup before restoring the saved Apple setting.
-- A memory warning arrives. Drop cached entries and pending demand. Keep the foreground portal and any work preparing it alive. Resume on navigation or after the viewer settles, once model unload and portal upload finish.
+- A memory warning arrives. Drop cached entries, the baker and pending speculative demand. Keep the foreground portal and any work preparing it alive. If ERP is running, let the crop loop handle model unload. Resume on navigation or after the viewer settles, once model unload and portal upload finish.
+
+### Reading ERP diagnostics
+
+The temporary file `tmp/sharp-portal-diag.log` holds up to 64 KiB of numeric CSV. Version 2 uses the following rows. Crop indexes start at zero. The viewer counts from one. Index -1 means before the first crop and -2 means all crops have been spooled.
+
+| Event | Row |
+| --- | --- |
+| Start | `2,6,cropCount` |
+| Crop spooled | `2,5,cropIndex,cropCount,physFootprintMiB,availMemMiB,cropMs` |
+| Cancel | `2,7,cancelReason,cropIndex` |
+| Error | `2,8,category,code,cropIndex,physFootprintMiB,availMemMiB` |
+| Finish | `2,9,totalMs,retainedSplats` |
+
+Cancel reasons are 0 unexpected cancellation, 1 navigation, 2 switch to inline, 3 disappearance, 4 background, 5 SHARP disabled, 6 vault lock, 7 Photos access revoked, 8 hidden item, 9 vault source changed and 10 Photos source changed.
+
+Error categories are 0 other, 1 SHARP export, 2 converter, 3 resampling, 4 merge, 5 pipeline, 6 Core ML, 7 Cocoa and 8 POSIX. Export codes are 1 invalid opacity, 2 other nonfinite field, 3 invalid covariance, 4 invalid shape, 5 invalid camera and 6 unsupported data type. Other categories use the numeric NSError code. Finish includes cache hits and measures preparation through the open attempt. It does not confirm visible pixels.
 
 ## Scripted transition coverage
 
