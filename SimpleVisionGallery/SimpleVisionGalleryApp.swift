@@ -1,8 +1,4 @@
 import SwiftUI
-#if os(visionOS)
-import CompositorServices
-import SplatCore
-#endif
 
 @main
 struct SimpleVisionGalleryApp: App {
@@ -76,13 +72,7 @@ struct SimpleVisionGalleryApp: App {
 
         #if os(visionOS)
         ImmersiveSpace(id: ExperimentalSharpSpace.id) {
-            let token = ExperimentalSharpCoordinator.shared.rendererToken
-            CompositorLayer(configuration: ExperimentalSharpLayerConfiguration()) { layer in
-                guard let token else { return }
-                Task { @MainActor in
-                    ExperimentalSharpCoordinator.shared.startRenderer(layer, token: token)
-                }
-            }
+            SharpHemisphereImmersiveView()
         }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
         #endif
@@ -101,26 +91,3 @@ struct SimpleVisionGalleryApp: App {
     }
 
 }
-
-
-#if os(visionOS)
-/// Matches SharpSceneViewer's ContentStageConfiguration at the package pin.
-private struct ExperimentalSharpLayerConfiguration: CompositorLayerConfiguration {
-    func makeConfiguration(capabilities: LayerRenderer.Capabilities,
-                           configuration: inout LayerRenderer.Configuration) {
-        configuration.depthFormat = .depth32Float
-        configuration.colorFormat = .bgra8Unorm_srgb
-        configuration.isFoveationEnabled = capabilities.supportsFoveation
-        let options: LayerRenderer.Capabilities.SupportedLayoutsOptions =
-            capabilities.supportsFoveation ? [.foveationEnabled] : []
-        let layouts = capabilities.supportedLayouts(options: options)
-        if layouts.contains(.layered) {
-            configuration.layout = .layered
-        } else if layouts.contains(.shared) {
-            configuration.layout = .shared
-        } else {
-            configuration.layout = .dedicated
-        }
-    }
-}
-#endif

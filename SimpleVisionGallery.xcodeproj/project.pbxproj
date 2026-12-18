@@ -48,6 +48,7 @@
 		9B92F89FE2ABFCC9D345B648 /* GalleryVaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37E9EB2F0C01725BBDED86B9 /* GalleryVaultView.swift */; };
 		A00352857C2BA9EB93D34479 /* GalleryShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9C21936B4D53C30AE3459E3B /* GalleryShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AD5FD2BE568C9485A26F15AB /* GalleryVirtualLibraryIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3751DEA2F2365B048ADFA94C /* GalleryVirtualLibraryIndex.swift */; };
+		AF209A8EFF06236C688937BB /* SharpHemisphereImmersiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 866A12F6C00CD0595C86F0E0 /* SharpHemisphereImmersiveView.swift */; };
 		B122B61164371B153654BA0B /* GalleryMediaToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEA1CE0FA4DACBB8674AF287 /* GalleryMediaToolbar.swift */; };
 		B57B21B5CA7E89791D244544 /* SimpleVisionGalleryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC727E97AFC386B880C62EB5 /* SimpleVisionGalleryApp.swift */; };
 		B7EA7FE0FAE9685E3628D10C /* GalleryVaultPhotoLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D6FA9D23D04E007086C161C /* GalleryVaultPhotoLibrary.swift */; };
@@ -124,6 +125,7 @@
 		739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpPortalRealityView.swift; sourceTree = "<group>"; };
 		73F3275C94BF86DDA0E3C502 /* GalleryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryManager.swift; sourceTree = "<group>"; };
 		84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExperimentalSharpCoordinator.swift; sourceTree = "<group>"; };
+		866A12F6C00CD0595C86F0E0 /* SharpHemisphereImmersiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpHemisphereImmersiveView.swift; sourceTree = "<group>"; };
 		8B060BF74FAB224A9E915D1E /* GalleryViewerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerStore.swift; sourceTree = "<group>"; };
 		8D6FA9D23D04E007086C161C /* GalleryVaultPhotoLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryVaultPhotoLibrary.swift; sourceTree = "<group>"; };
 		8DD0523A80A0245F8B3FEA2B /* GalleryVaultModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryVaultModels.swift; sourceTree = "<group>"; };
@@ -205,6 +207,7 @@
 				BAFDAD472431DA0C9DBFD556 /* ERP180Pipeline.swift */,
 				682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */,
 				84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */,
+				866A12F6C00CD0595C86F0E0 /* SharpHemisphereImmersiveView.swift */,
 				739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */,
 			);
 			path = ExperimentalSharp;
@@ -419,6 +422,7 @@
 				0749F352CC7FC1C28FCA9416 /* GalleryViewerWindows.swift in Sources */,
 				AD5FD2BE568C9485A26F15AB /* GalleryVirtualLibraryIndex.swift in Sources */,
 				90D1A8F7A3915EC497574229 /* GalleryVisibilityPreferences.swift in Sources */,
+				AF209A8EFF06236C688937BB /* SharpHemisphereImmersiveView.swift in Sources */,
 				00891FDFF2EA9C905374CCD7 /* SharpPortalRealityView.swift in Sources */,
 				B57B21B5CA7E89791D244544 /* SimpleVisionGalleryApp.swift in Sources */,
 			);
@@ -705,7 +709,7 @@
 			repositoryURL = "https://github.com/llucid-97/SharpSceneViewer.git";
 			requirement = {
 				kind = revision;
-				revision = ba8789c18bfa90c3cf8d10b375bbaba991738299;
+				revision = c518c1119721149b826d519a4ced822a7775bd65;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

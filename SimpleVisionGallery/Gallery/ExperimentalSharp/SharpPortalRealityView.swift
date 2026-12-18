@@ -125,8 +125,9 @@ struct SharpPortalRealityView: View {
         do {
             let start = ContinuousClock.now
             defer { onUpload(ExperimentalSharpDiagnostics.elapsed(since: start)) }
-            (colorTexture, usedMipLevels) = try await makeStraightAlphaTexture(
+            (colorTexture, usedMipLevels) = try await Self.makeStraightAlphaTexture(
                 from: asset.colorAtlas, pageStride: asset.atlasPageStride, requestedMipLevels: mipLevels,
+                camera: asset.camera, tiles: asset.tiles,
                 device: device, commandQueue: commandQueue, feather: !world.children.isEmpty
             )
         }
@@ -143,7 +144,8 @@ struct SharpPortalRealityView: View {
         for (order, layerTiles) in tilesByDepth.sorted(by: { $0.key > $1.key }).enumerated() {
             try Task.checkCancellation()
             let tiles = layerTiles.value
-            let mesh = try makeTileMesh(tiles, apertureCenter: portalCenter)
+            let mesh = try Self.makeTileMesh(tiles, translation: SIMD3(-portalCenter.x, -portalCenter.y,
+                                                                      asset.apertureDepthMeters))
             let layer = ModelEntity(mesh: mesh, materials: [material])
             layer.components.set(ModelSortGroupComponent(group: sortGroup, order: Int32(order + 1)))
             world.addChild(layer)
@@ -180,15 +182,14 @@ struct SharpPortalRealityView: View {
     /// Metal atlas coordinates have v=0 at the top; RealityKit mesh UVs have
     /// v=0 at the bottom. This mesh explicitly applies the one required V flip.
     @MainActor
-    private func makeTileMesh(_ tiles: [PortalLayerTile], apertureCenter: SIMD2<Float>) throws -> MeshResource {
+    fileprivate static func makeTileMesh(_ tiles: [PortalLayerTile],
+                                         translation: SIMD3<Float>) throws -> MeshResource {
         var positions: [SIMD3<Float>] = []
         var textureCoordinates: [SIMD2<Float>] = []
         var indices: [UInt32] = []
         positions.reserveCapacity(tiles.count * 4)
         textureCoordinates.reserveCapacity(tiles.count * 4)
         indices.reserveCapacity(tiles.count * 6)
-
-        let translation = SIMD3(-apertureCenter.x, -apertureCenter.y, asset.apertureDepthMeters)
 
         // Independent plane fits can disagree along a shared edge. Off-axis
         // that exposes the backdrop. Average positions within this depth layer
@@ -296,8 +297,9 @@ struct SharpPortalRealityView: View {
     /// RealityKit's UnlitMaterial transparent blend uses straight-alpha source
     /// color. Convert directly into RealityKit’s replacement texture when writable.
     @MainActor
-    private func makeStraightAlphaTexture(from source: any MTLTexture,
+    fileprivate static func makeStraightAlphaTexture(from source: any MTLTexture,
                                           pageStride: Int, requestedMipLevels: Int,
+                                          camera: SharpCamera, tiles: [PortalLayerTile],
                                           device: any MTLDevice,
                                           commandQueue: any MTLCommandQueue,
                                           feather: Bool) async throws -> (texture: TextureResource, usedMipLevels: Int) {
@@ -338,11 +340,10 @@ struct SharpPortalRealityView: View {
         let columns = (width + pageStride - 1) / pageStride
         let rows = (height + pageStride - 1) / pageStride
         let atlasSize = SIMD2(Float(width), Float(height))
-        let camera = asset.camera
         var photoSize = SIMD2(Float(camera.imageWidth), Float(camera.imageHeight))
         var photoOrigins = [SIMD2<Float>](repeating: .zero, count: feather ? columns * rows : 1)
         if feather {
-            for tile in asset.tiles {
+            for tile in tiles {
                 let origin = tile.uvOrigin * atlasSize
                 let slot = Int(origin.y) / pageStride * columns + Int(origin.x) / pageStride
                 photoOrigins[slot] = SIMD2(Float(tile.tileX * 16), Float(tile.tileY * 16))
@@ -517,6 +518,78 @@ struct SharpPortalRealityView: View {
         destination.write(pixel, gid);
     }
     """#
+}
+
+/// Uploads the five face atlases with the same alpha-safe mip conversion used by
+/// the windowed portal. Face meshes stay face-local so worldFromFace is applied
+/// exactly once by RealityKit.
+@MainActor
+enum SharpHemisphereRenderer {
+    static func makeRoot(_ asset: HemisphereLayerAsset) async throws -> Entity {
+        try Task.checkCancellation()
+        guard asset.faces.count == HemisphereFaceKind.allCases.count, asset.totalTileCount > 0 else {
+            throw PortalViewError.emptyScene
+        }
+        let root = Entity()
+        let sortGroup = ModelSortGroup()
+        var ordered: [(model: ModelEntity, depth: Float, face: String)] = []
+
+        for face in asset.faces {
+            try Task.checkCancellation()
+            let faceRoot = Entity()
+            faceRoot.transform = Transform(matrix: face.worldFromFace)
+            root.addChild(faceRoot)
+            guard !face.asset.tiles.isEmpty else { continue }
+
+            let source = face.asset.colorAtlas
+            guard source.pixelFormat == .rgba8Unorm_srgb,
+                  let queue = source.device.makeCommandQueue() else {
+                throw PortalViewError.unsupportedAtlas
+            }
+            let mipLevels = face.asset.atlasPageStride.isMultiple(of: 2)
+                ? min(2, face.asset.maxSafeMipLevels, source.mipmapLevelCount) : 1
+            let (texture, actualMipLevels) = try await SharpPortalRealityView.makeStraightAlphaTexture(
+                from: source, pageStride: face.asset.atlasPageStride,
+                requestedMipLevels: mipLevels, camera: face.asset.camera,
+                tiles: face.asset.tiles, device: source.device, commandQueue: queue,
+                feather: false
+            )
+            try Task.checkCancellation()
+
+            let sampler = MTLSamplerDescriptor()
+            sampler.minFilter = .linear
+            sampler.magFilter = .linear
+            sampler.mipFilter = actualMipLevels > 1 ? .linear : .notMipmapped
+            sampler.maxAnisotropy = 1
+            sampler.sAddressMode = .clampToEdge
+            sampler.tAddressMode = .clampToEdge
+            var material = UnlitMaterial()
+            material.color = .init(texture: .init(texture, sampler: .init(sampler)))
+            material.blending = .transparent(opacity: .init(scale: 1))
+            material.readsDepth = false
+            material.writesDepth = false
+
+            for (depth, tiles) in Dictionary(grouping: face.asset.tiles, by: \.centerDepthMeters) {
+                try Task.checkCancellation()
+                let mesh = try SharpPortalRealityView.makeTileMesh(tiles, translation: .zero)
+                let model = ModelEntity(mesh: mesh, materials: [material])
+                faceRoot.addChild(model)
+                ordered.append((model, depth, face.kind.rawValue))
+            }
+        }
+
+        // The shared sort group controls transparent compositing across face
+        // seams as well as within each face.
+        ordered.sort {
+            if $0.depth != $1.depth { return $0.depth > $1.depth }
+            return $0.face < $1.face
+        }
+        for (index, entry) in ordered.enumerated() {
+            try Task.checkCancellation()
+            entry.model.components.set(ModelSortGroupComponent(group: sortGroup, order: Int32(index)))
+        }
+        return root
+    }
 }
 
 private enum PortalViewError: LocalizedError {
