@@ -1,6 +1,5 @@
 #if os(visionOS)
 import Combine
-import CompositorServices
 import CoreGraphics
 import CoreImage
 import CoreML
@@ -29,7 +28,7 @@ struct BakedSharpPortal: Sendable {
 
 enum ExperimentalSharpDiagnostics {
     enum Event: Int, Sendable {
-        case conversion = 1, presentation, cache_reject_limit, memoryWarning, erp_crop, erp_start, erp_cancel, erp_error, erp_finish
+        case conversion = 1, presentation, cache_reject_limit, memoryWarning, erp_crop, erp_start, erp_cancel, erp_error, erp_finish, hemisphere_bake
     }
 
     enum Outcome: Int, Sendable {
@@ -96,6 +95,13 @@ enum ExperimentalSharpDiagnostics {
             values += [Int(footprint), Int(available)]
         }
         let line = Data((values.map(String.init).joined(separator: ",") + "\n").utf8)
+        queue.sync { append(line) }
+    }
+
+    // CSV v2, event 10: version,event,estimatedMiB,totalTileCount,bakeMs,physFootprintMiB,availMemMiB.
+    nonisolated static func recordHemisphereBake(estimatedBytes: Int, totalTileCount: Int, bakeMs: Double) {
+        let (footprintMiB, availableMiB) = memoryMiB()
+        let line = Data("2,\(Event.hemisphere_bake.rawValue),\(Double(estimatedBytes) / 1_048_576),\(totalTileCount),\(bakeMs),\(footprintMiB),\(availableMiB)\n".utf8)
         queue.sync { append(line) }
     }
 
@@ -282,9 +288,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var pendingRequest: Request?
     private var work: Task<Void, Never>?
     private var state: PresentationState?
-    private var pendingScene: URL?
-    private var controls: SplatVisionControls?
-    private var session: SplatVisionSession?
+    private(set) var hemispherePresentation: SharpHemispherePresentation?
     private var openingTask: Task<Bool, Never>?
     private var dismissalTask: Task<Void, Never>?
     private var inlinePortalAsset: BakedSharpPortal?
@@ -335,10 +339,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         return token
     }
 
-    func controls(owner: UUID, photoKey: String?) -> SplatVisionControls? {
+    func controls(owner: UUID, photoKey: String?) -> SharpHemispherePresentation? {
         guard presentationToken != nil, let request, request.owner == owner,
               request.photoKey == photoKey else { return nil }
-        return controls
+        return hemispherePresentation
     }
 
     static var modelLocation: ModelLocation { findModel().location }
@@ -1021,7 +1025,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         if let cached = cache[key], FileManager.default.fileExists(atPath: cached.ply.path),
            FileManager.default.fileExists(atPath: cached.ply.deletingPathExtension().appendingPathExtension("camera.json").path) {
             touch(key)
-            pendingScene = cached.ply
+            try await bakeHemisphere(sceneURL: cached.ply, request: request)
             return cached.retained
         }
         evict(key)
@@ -1044,12 +1048,52 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             try Task.checkCancellation()
             try verifyAccess(to: key.source)
             try remember(url, directory: request.directory, retained: retained, for: key)
-            pendingScene = url
+            try await bakeHemisphere(sceneURL: url, request: request)
             return retained
         } catch {
             await converter.unloadModel()
             throw error
         }
+    }
+
+    private func bakeHemisphere(sceneURL: URL, request: Request) async throws {
+        status = "Baking immersive layers…"
+        let cameraURL = sceneURL.deletingPathExtension().appendingPathExtension("camera.json")
+        let camera = try SharpCamera.load(from: cameraURL)
+        try Task.checkCancellation()
+        let started = ContinuousClock.now
+        let asset: HemisphereLayerAsset
+        do {
+            let baker = try await Self.makePortalBaker()
+            asset = try await baker.makeHemisphereLayers(
+                sceneURL: sceneURL,
+                camera: camera,
+                options: HemisphereLayerOptions(
+                    frontResolution: 2048,
+                    colorFormat: .rgba8UnormSRGB,
+                    minimumPageAlpha: 1.0 / 255.0,
+                    includeDepthAtlas: false
+                ),
+                progress: { message in
+                    Task { @MainActor in
+                        let coordinator = Self.shared
+                        guard coordinator.request?.token == request.token,
+                              coordinator.status != nil, coordinator.state == nil else { return }
+                        coordinator.status = message
+                    }
+                }
+            )
+        }
+        let bakeMs = ExperimentalSharpDiagnostics.elapsed(since: started)
+        ExperimentalSharpDiagnostics.recordHemisphereBake(
+            estimatedBytes: asset.estimatedBytes,
+            totalTileCount: asset.totalTileCount,
+            bakeMs: bakeMs
+        )
+        try Task.checkCancellation()
+        try verifyAccess(to: request.key.source)
+        guard self.request?.token == request.token else { throw CancellationError() }
+        hemispherePresentation = SharpHemispherePresentation(asset: asset)
     }
 
     private func getPortalBaker(retainingFor epoch: Int) async throws -> SplatPortalBaker {
@@ -1162,7 +1206,6 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private func openPresentation(token: UUID, open: OpenImmersiveSpaceAction) async {
         status = "Opening 3D scene…"
-        controls = SplatVisionControls()
         state = .opening(token)
         let opening = Task {
             switch await open(id: ExperimentalSharpSpace.id) {
@@ -1218,26 +1261,24 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         if request?.owner == owner { await beginDismissal()?.value }
     }
 
-    private func beginDismissal() -> Task<Void, Never>? {
+    private func beginDismissal(alreadyDismissed: Bool = false) -> Task<Void, Never>? {
         if let dismissalTask { return dismissalTask }
         guard let request, state?.token == request.token else { return nil }
         state = .closing(request.token)
-        pendingScene = nil
+        let presentation = hemispherePresentation
+        hemispherePresentation = nil
+        presentation?.clear()
         request.media.clearSharpComparison()
         endComparison(owner: request.owner, media: request.media)
         let opening = openingTask
-        let rendering = session
-        rendering?.stop()
         let dismissal = Task {
             // During opening, only this task handles the eventual result and dismissal.
             let opened = await opening?.value ?? true
-            if opened { await request.dismiss() }
-            await rendering?.stopped()
+            if opened, !alreadyDismissed { await request.dismiss() }
+            await presentation?.waitForUpload()
             await request.media.waitForSharpComparison()
-            session = nil
             openingTask = nil
             state = nil
-            controls = nil
             finishRequest(request)
             dismissalTask = nil
         }
@@ -1248,30 +1289,21 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private func finishRequest(_ finished: Request) {
         defer { reconcilePrefetch() }
         guard request?.token == finished.token else { return }
-        pendingScene = nil
+        // Cancellation can land after the bake but before the space starts opening.
+        hemispherePresentation?.clear()
+        hemispherePresentation = nil
         finished.media.endSharpMemoryAdmission()
         request = nil
     }
 
-    func startRenderer(_ layer: LayerRenderer, token: UUID) {
-        guard rendererToken == token, let scene = pendingScene, let controls else { return }
-        pendingScene = nil
-        let onError: @Sendable (String) -> Void = { message in
-            Task { @MainActor in Self.shared.rendererFailed(token: token, message: message) }
-        }
-        let onStopped: @Sendable () -> Void = {
-            Task { @MainActor in
-                let coordinator = Self.shared
-                if coordinator.rendererToken == token { coordinator.close() }
-            }
-        }
-        session = SplatVisionRenderer.start(layer, sceneURL: scene, viewingModeOverride: .immersive,
-            controls: controls, maxSplats: nil, onError: onError, onStopped: onStopped)
+    func hemisphereDisappeared(_ presentation: SharpHemispherePresentation) {
+        guard hemispherePresentation === presentation else { return }
+        _ = beginDismissal(alreadyDismissed: true)
     }
 
-    private func rendererFailed(token: UUID, message: String) {
-        guard rendererToken == token else { return }
-        if statusOwner == request?.owner { error = message }
+    func hemisphereFailed(_ presentation: SharpHemispherePresentation) {
+        guard hemispherePresentation === presentation else { return }
+        if statusOwner == request?.owner { error = "Couldn’t render the SHARP scene." }
         close()
     }
 
