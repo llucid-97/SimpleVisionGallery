@@ -181,6 +181,86 @@ func runMathGroups() {
     print("PASS invariant 8: focal parity")
 }
 
+func runHighPPDRigGroup() {
+    check(ERP180RigPreset(rawValue: "high_pp") == nil, "unknown presets are rejected")
+    let preset = ERP180RigPreset.highPPD
+    let views = preset.views
+    check(preset.rawValue == "high_ppd", "high PPD preset name")
+    check(preset.viewCount == 19 && views.count == 19, "high PPD has nineteen views")
+    check(near(preset.fovRadians, 48 * .pi / 180) && near(preset.t, tan(24 * .pi / 180)), "high PPD FOV and tangent")
+    check(near(preset.focalLengthPx, 1536 / (2 * tan(24 * .pi / 180))) && near(preset.focalLengthPx, 1724.956242358438, 1e-9), "high PPD focal length")
+    check(near(preset.featherDeltaRadians, 1.5 * .pi / 180), "high PPD feather width")
+    let betaDegrees = [39.0, 70.5, 78.0]
+    for ring in 0..<3 {
+        for m in 0..<6 {
+            let index = 1 + 6 * ring + m
+            let psi = (2 * Double(m) + (ring % 2 == 0 ? 0 : 1)) * .pi / 6
+            let beta = betaDegrees[ring] * .pi / 180
+            let expected = SIMD3(sin(beta) * cos(psi), sin(beta) * sin(psi), cos(beta))
+            check(simd_length(views[index].forward - expected) < 1e-10, "high PPD ordered axis \(index)")
+            check(near(views[index].yawRadians, atan2(expected.x, expected.z)) && near(views[index].pitchRadians, -asin(expected.y)), "high PPD yaw/pitch \(index)")
+        }
+    }
+    var maps = Array(repeating: [Double?](repeating: nil, count: ERP180GaussianMerger.binCount), count: preset.viewCount)
+    let cone = cos(preset.fovRadians / 2)
+    for bin in 0..<ERP180GaussianMerger.binCount {
+        let d = erpPixelToWorldRay(u: bin % 180, v: bin / 180, width: 180, height: 180)
+        for view in views where simd_dot(d, view.forward) >= cone {
+            maps[view.index][bin] = log(1 + Double(view.index) / 20)
+        }
+    }
+    let aligned = ERP180GaussianMerger.solveScales(maps, preset: preset)
+    check(aligned.edges.count == 42 && aligned.components.count == 1 && !aligned.components[0].solveFailed,
+          "19-view cone overlaps connect the Cholesky solve")
+    for i in views.indices {
+        check(near(aligned.scales[i], 1 / (1 + Double(i) / 20)), "recovered scale for crop \(i)")
+    }
+
+    // At azimuth 30 degrees, intersect the first two rings' bisector with the symmetry plane.
+    let u = sqrt(3.0) / 2
+    let beta = 39 * Double.pi / 180
+    let beta2 = 70.5 * Double.pi / 180
+    let rho = atan2(cos(beta) - cos(beta2), sin(beta2) - u * sin(beta))
+    let tripleRay = SIMD3(u * sin(rho), sin(rho) / 2, cos(rho))
+    check(near(acos(simd_dot(views[1].forward, tripleRay)) * 180 / .pi, 22.389159718, 1e-8), "worst triple")
+    let tripleBin = ERP180GaussianMerger.directionBin(tripleRay)
+    var tripleMaps = Array(repeating: [Double?](repeating: nil, count: ERP180GaussianMerger.binCount), count: preset.viewCount)
+    for crop in [1, 2, 7] { tripleMaps[crop][tripleBin] = 0 }
+    let ownership = ERP180GaussianMerger.ownership(direction: tripleRay, maps: tripleMaps, preset: preset)
+    let live = ownership?.weights.filter { $0 > 0 } ?? []
+    check(ownership?.feathered == true && live.count == 3 && live.allSatisfy { near($0, 1.0 / 3, 1e-6) },
+          "high PPD limiting three-way feather")
+
+    // A 0.75° gap gives the second crop half the owner's unnormalized weight.
+    let depths = ERP180GaussianMerger.alignedDepthMaps(maps, scales: aligned.scales)
+    for (gap, expected) in [(0.75, 1.0 / 3), (1.51, 0.0)] {
+        let d = ray(phi: (39 - gap) * .pi / 360, theta: 0)
+        let seam = ERP180GaussianMerger.ownership(direction: d, maps: depths, preset: preset)!
+        check(seam.feathered && near(seam.weights[seam.candidates.firstIndex(of: 1)!], expected),
+              "high PPD feather at gap \(gap)")
+    }
+    check(!ERP180GaussianMerger.validate(gaussian(0.5, 0, 1), crop: 0, preset: preset),
+          "reject means beyond the 48-degree crop")
+
+    for view in views {
+        let r = view.rotation
+        let identity = r.transpose * r
+        for row in 0..<3 { for col in 0..<3 { check(near(identity[row,col], row == col ? 1 : 0), "high PPD orthogonality \(view.index)") } }
+        check(near(simd_determinant(r), 1) && simd_length(simd_cross(view.right, view.down) - view.forward) < 1e-10, "high PPD proper rotation \(view.index)")
+        check(near(abs(simd_dot(ERP180Rig.quaternion(from: r).vector, view.quaternion.vector)), 1), "high PPD quaternion parity \(view.index)")
+    }
+    let step = Double.pi / 360
+    for theta in stride(from: -.pi / 2, through: .pi / 2, by: step) {
+        for phi in stride(from: -.pi / 2, through: .pi / 2, by: step) {
+            let d = ray(phi: phi, theta: theta)
+            check(views.contains { eligible(d, $0.rotation, tangent: preset.t) }, "high PPD crop coverage")
+            let nearest = views.map { acos(max(-1, min(1, simd_dot(d, $0.forward)))) }.min()!
+            check(nearest <= 22.389160 * .pi / 180 + 1e-9, "high PPD nearest-axis bound")
+        }
+    }
+    print("PASS high_ppd rig, rotation, and closed-hemisphere coverage")
+}
+
 func gaussian(_ x: Float, _ y: Float, _ z: Float, _ color: Float = 0, _ opacity: Float = 0, _ scale: Float = -2, _ q: (Float,Float,Float,Float) = (1,0,0,0)) -> ERP180LocalGaussian {
     ERP180LocalGaussian(x:x,y:y,z:z,fDC0:color,fDC1:color,fDC2:color,opacityLogit:opacity,scale0:scale,scale1:scale,scale2:scale,rotW:q.0,rotX:q.1,rotY:q.2,rotZ:q.3)
 }
@@ -413,7 +493,8 @@ func makeRGBAImage(_ rgba:[UInt8], width:Int, height:Int) -> CGImage {
 /// crop pixel. It intentionally avoids ERP180CropResampler and its ray helpers.
 func referenceCropPixel(_ source:ERP180PreparedImage, view:ERP180RigView, u:Int, v:Int)->[UInt8] {
     let px=Double(u), py=Double(v)
-    let ax=(px+0.5-768.0)/768.0, by=(py+0.5-768.0)/768.0
+    let f = view.preset == .standard ? 768.0 : 1724.956242358438
+    let ax=(px+0.5-768.0)/f, by=(py+0.5-768.0)/f
     let n=sqrt(ax*ax+by*by+1)
     let d=view.rotation*SIMD3(ax/n,by/n,1/n)
     if d.z < 0 { return [128,128,128] }
@@ -456,6 +537,10 @@ func runResamplerGroup() throws {
     let centerSample=(768*1536+768)*3
     check(Array(center.rgb8[centerSample..<centerSample+3]) == referenceCropPixel(prepared,view:ERP180Rig.defaultSevenView[0],u:768,v:768),"bilinear interpolation agrees with independent oracle")
     check(center.validityMask?.allSatisfy{$0==1} == true,"forward crop validity mask")
+    let highView = ERP180RigPreset.highPPD.views[0]
+    let high = try ERP180CropResampler.resample(prepared: prepared, view: highView)
+    check(Array(high.rgb8[top..<top+3]) == referenceCropPixel(prepared, view: highView, u: 768, v: 0),
+          "high PPD resampling uses the narrow forward crop")
     let clampSource=ERP180PreparedImage(width:1,height:1,rgb8:[17,88,203])
     let clamped=try ERP180CropResampler.resample(prepared:clampSource,view:ERP180Rig.defaultSevenView[0])
     check(Array(clamped.rgb8[0..<3]) == [17,88,203] && Array(clamped.rgb8[(1535*1536+1535)*3..<(1535*1536+1535)*3+3]) == [17,88,203],"bilinear sampling clamps coordinates to 1x1 bounds")
@@ -504,12 +589,53 @@ func runPipelineGroup() async throws {
     let manifest=try JSONSerialization.jsonObject(with:Data(contentsOf:result.manifestURL)) as! [String:Any]
     check(manifest["specVersion"] as? Int==1 && manifest["metricScale"] as? Bool==true,"pipeline manifest provenance")
     print("PASS invariant 10: CGImage to seven crops to spooled PLY")
+
+    let highDirectory = root.appendingPathComponent("high", isDirectory: true)
+    try FileManager.default.createDirectory(at: highDirectory, withIntermediateDirectories: true)
+    let highPLY = highDirectory.appendingPathComponent("high.ply")
+    var highCalls = 0
+    var highCleanups = 0
+    var highFocals: [Float] = []
+    let high = try await ERP180Pipeline.generate(erp: erp, inputURL: input, plyURL: highPLY,
+        model: ERP180ModelMetadata(focalInputRoute: "explicit_f_px"), preset: .highPPD,
+        inferenceDidFinish: {
+            highCleanups += 1
+            check(highCalls == 19 && !FileManager.default.fileExists(atPath: highPLY.path), "high PPD unload hook precedes merge output")
+        }, inference: { _, focal in
+            highCalls += 1
+            highFocals.append(focal)
+            return [gaussian(0, 0, 1, 0, Float(ERP180LocalGaussian.logit(0.8)), -2)]
+        })
+    check(highCleanups == 1 && highCalls == 19 && highFocals.allSatisfy { near(Double($0), ERP180RigPreset.highPPD.focalLengthPx, 1e-4) }, "high PPD executes all 19 crops with its focal length")
+    let highSidecar = try JSONSerialization.jsonObject(with: Data(contentsOf: high.cameraURL)) as! [String: Any]
+    check(near(highSidecar["fx"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9) && near(highSidecar["fy"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9), "high PPD camera focal fields")
+    check(highSidecar["projection"] as? String == "immersive180" && highSidecar["cx"] as? Double == 768 && highSidecar["cy"] as? Double == 768, "high PPD camera projection and center")
+    let highManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: high.manifestURL)) as! [String: Any]
+    check(highManifest["preset"] as? String == "high_ppd", "high PPD preset recorded in manifest")
+    check(high.diagnostics.retainedCounts == Array(repeating: 1, count: 19), "every axis survives uncapped")
+    let highData = try Data(contentsOf: high.plyURL)
+    let highVertexOffset = highData.range(of: Data("end_header\n".utf8))!.upperBound
+    check(highData.count - highVertexOffset == 56 * high.diagnostics.retainedCounts.reduce(0, +), "19 crop streaming spool has packed PLY stride")
+    var cancelledCleanups = 0
+    let cancelledURL = highDirectory.appendingPathComponent("cancelled.ply")
+    do {
+        _ = try await ERP180Pipeline.generate(erp: erp, inputURL: input, plyURL: cancelledURL,
+            model: ERP180ModelMetadata(focalInputRoute: "synthetic"), preset: .highPPD,
+            inferenceDidFinish: { cancelledCleanups += 1 },
+            inference: { _, _ in throw CancellationError() })
+        fatalError("cancelled inference returned a scene")
+    } catch is CancellationError {
+        check(cancelledCleanups == 1 && !FileManager.default.fileExists(atPath: cancelledURL.path),
+              "cancelled inference awaits cleanup without publishing")
+    }
+    print("PASS high_ppd 19-crop streaming pipeline and camera")
 }
 
 @main struct ERP180HostTests {
     static func main() async throws {
         setbuf(stdout,nil)
         runMathGroups()
+        runHighPPDRigGroup()
         try runMergeGroups()
         try runResamplerGroup()
         try await runPipelineGroup()

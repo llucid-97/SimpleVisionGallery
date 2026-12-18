@@ -876,7 +876,7 @@ private struct GalleryViewerPane: View {
                         (inlineAppleComparison ? "Apple Spatial Scene" : "SHARP Portal"))
                     .contextMenu {
                         Button("Normal 2D Spatial Scene (SHARP)") { startSharp(.portal) }
-                        Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive) }
+                        Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive, preset: .highPPD) }
                     }
                     .disabled(!sharp.canStart && inlinePortalAsset == nil && !sharp.isBuildingInlinePortal(owner: session.id))
                 } else {
@@ -1009,7 +1009,7 @@ private struct GalleryViewerPane: View {
         }
     }
 
-    private func startSharp(_ mode: SplatViewingMode) {
+    private func startSharp(_ mode: SplatViewingMode, preset: ERP180RigPreset = .standard) {
         guard let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
         clearSharpComparison()
         if mode == .portal {
@@ -1027,12 +1027,12 @@ private struct GalleryViewerPane: View {
                         sharpERPTransition = nil
                         return
                     }
-                    sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
+                    sharp.start(item: item, owner: session.id, mode: mode, preset: preset, open: openImmersiveSpace,
                         dismiss: dismissImmersiveSpace, media: media)
                     sharpERPTransition = nil
                 }
             } else if sharp.canStart {
-                sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
+                sharp.start(item: item, owner: session.id, mode: mode, preset: preset, open: openImmersiveSpace,
                     dismiss: dismissImmersiveSpace, media: media)
             }
         }

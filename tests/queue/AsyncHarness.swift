@@ -27,8 +27,8 @@ extension Notification.Name { static let galleryVaultWillLock = Notification.Nam
         let error: Error? = isUnlocked && epoch == authEpoch ? nil : Injected.locked
         return requests.map { .init(id: $0.id, error: error) }
     }
-    var copyDelay = 0
-    var deletionDelay = 0
+    var holdCopy = false
+    var holdDeletion = false
     var inCopy = false
     var inPhotosDelete = false
     var lastDestinationID: String?
@@ -38,10 +38,10 @@ extension Notification.Name { static let galleryVaultWillLock = Notification.Nam
         guard isUnlocked, epoch == authEpoch else { throw Injected.locked }
         lastDestinationID = destination?.id
         inCopy = true
-        try? await Task.sleep(for: .milliseconds(copyDelay))
+        while holdCopy { try? await Task.sleep(for: .milliseconds(2)) }
         inCopy = false; inPhotosDelete = true
         onPhotosWaitChanged(true)
-        try? await Task.sleep(for: .milliseconds(deletionDelay))
+        while holdDeletion { try? await Task.sleep(for: .milliseconds(2)) }
         onPhotosWaitChanged(false)
         inPhotosDelete = false
         return .init(deleted: 1)
@@ -122,7 +122,13 @@ extension Notification.Name { static let galleryVaultWillLock = Notification.Nam
         store.photoDelay = 150
         let b = UUID(), bKey = "vault:\(b.uuidString)"
         photo("A"); queue.enqueueVaultRecycle(recordID: b); photo("C")
-        try? await Task.sleep(for: .milliseconds(65))
+        // Lock only after A starts. A fixed delay can fire before the queue's coalescing timer,
+        // removing B while A and C are both still waiting and changing the scenario under test.
+        let startDeadline = ContinuousClock.now + .seconds(10)
+        while store.batches.isEmpty && ContinuousClock.now < startDeadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        precondition(store.batches == [["A"]] && store.completed.isEmpty, "A must be in flight at lock")
         vault.lock(); vault.isUnlocked = true
         queue.enqueueVaultRecycle(recordID: b)
         precondition(queue.isPending(bKey))
@@ -177,21 +183,26 @@ extension Notification.Name { static let galleryVaultWillLock = Notification.Nam
         await idle(queue)
         precondition(duplicateCompletionCalls == 0, "rejected bulk input must not call completion")
         store.reset()
-        vault.copyDelay = 80; vault.deletionDelay = 100
+        vault.holdCopy = true; vault.holdDeletion = true
         queue.photosWatchdogDelay = .milliseconds(20)
         let watchEpoch = vault.authEpoch
         queue.enqueueMove(item: .photos(.init(localIdentifier: "plain-vault")), sourceAlbumID: "source", sessionID: UUID(),
             action: .moveToVault(id: nil, epoch: watchEpoch, sourceAlbumID: "source"))
-        while !vault.inCopy { try? await Task.sleep(for: .milliseconds(2)) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !vault.inCopy && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        precondition(vault.inCopy, "copy must start")
         try? await Task.sleep(for: .milliseconds(40))
         precondition(!queue.photosUnresponsive, "encrypted copying must not start the Photos watchdog")
-        while !vault.inPhotosDelete { try? await Task.sleep(for: .milliseconds(2)) }
-        try? await Task.sleep(for: .milliseconds(40))
-        precondition(queue.photosUnresponsive, "a stalled Photos delete must surface the watchdog")
+        vault.holdCopy = false
+        while !queue.photosUnresponsive && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        precondition(vault.inPhotosDelete && queue.photosUnresponsive, "a stalled Photos delete must surface the watchdog")
+        vault.holdDeletion = false
         await idle(queue)
         precondition(!queue.photosUnresponsive && vault.lastDestinationID == nil,
                      "Photos warning must clear and no-destination move must stay no-destination")
-        vault.copyDelay = 0; vault.deletionDelay = 0; queue.photosWatchdogDelay = .seconds(20)
+        queue.photosWatchdogDelay = .seconds(20)
         print("PASS production queue with fake Photos and vault backends")
     }
 }

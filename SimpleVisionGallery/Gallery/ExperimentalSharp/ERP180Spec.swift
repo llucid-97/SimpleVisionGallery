@@ -4,9 +4,9 @@ import simd
 /// Constants and reference geometry for the Option A ERP180 pipeline.
 nonisolated enum ERP180Spec {
     static let cropSize = 1536
-    static let fovRadians = Double.pi / 2
-    static let focalLengthPx = 768.0
-    static let principalPoint = 768.0
+    static let fovRadians = ERP180RigPreset.standard.fovRadians
+    static let focalLengthPx = ERP180RigPreset.standard.focalLengthPx
+    static let principalPoint = Double(cropSize) / 2
     static let binCountPhi = 180
     static let binCountTheta = 180
     static let evidenceMinAlpha = 0.05
@@ -17,7 +17,7 @@ nonisolated enum ERP180Spec {
     static let minPairOverlapBins = 64
     static let maxPairLogRatioIQR = 0.20
     static let scaleClampRange = 0.5...2.0
-    static let featherDeltaRadians = 4.0 * Double.pi / 180.0
+    static let featherDeltaRadians = ERP180RigPreset.standard.featherDeltaRadians
     static let seamDepthDisagreementLog = log(1.10)
     static let alphaMin = 1.0 / 255.0
     static let epsilonAlpha = 1e-6
@@ -25,7 +25,26 @@ nonisolated enum ERP180Spec {
     static let angularBinCount = binCountPhi * binCountTheta
 }
 
+nonisolated public enum ERP180RigPreset: String, Sendable, CaseIterable, Hashable {
+    case standard
+    case highPPD = "high_ppd"
+
+    var fovRadians: Double { self == .standard ? .pi / 2 : 48 * .pi / 180 }
+    // Keep the exact unit tangent for the original rig, including its edge tests.
+    var t: Double { self == .standard ? 1 : tan(fovRadians / 2) }
+    var focalLengthPx: Double { ERP180Spec.principalPoint / t }
+    var featherDeltaRadians: Double { (self == .standard ? 4.0 : 1.5) * .pi / 180 }
+    var views: [ERP180RigView] {
+        switch self {
+        case .standard: ERP180Rig.defaultSevenView
+        case .highPPD: ERP180Rig.highPPDViews
+        }
+    }
+    var viewCount: Int { views.count }
+}
+
 nonisolated struct ERP180RigView {
+    let preset: ERP180RigPreset
     let index: Int
     let yawRadians: Double
     let pitchRadians: Double
@@ -40,7 +59,9 @@ nonisolated struct ERP180RigView {
 }
 
 nonisolated enum ERP180Rig {
-    static let defaultSevenView: [ERP180RigView] = makeDefaultSevenView()
+    static let defaultSevenView: [ERP180RigView] = makeViews(.standard, tilts: [.pi / 3])
+
+    static let highPPDViews = makeViews(.highPPD, tilts: [39.0, 70.5, 78.0].map { $0 * .pi / 180 })
 
     static func makeRotation(yaw h: Double, pitch p: Double) -> simd_double3x3 {
         let right = SIMD3(cos(h), 0, -sin(h))
@@ -116,16 +137,19 @@ nonisolated enum ERP180Rig {
         return simd_quatd(ix: x, iy: y, iz: z, r: w)
     }
 
-    private static func makeDefaultSevenView() -> [ERP180RigView] {
-        (0..<7).map { index in
+    private static func makeViews(_ preset: ERP180RigPreset, tilts: [Double]) -> [ERP180RigView] {
+        (0...(6 * tilts.count)).map { index in
             let yaw: Double
             let pitch: Double
             if index == 0 {
                 yaw = 0
                 pitch = 0
             } else {
-                let psi = Double(index - 1) * Double.pi / 3
-                let forward = SIMD3(sin(Double.pi / 3) * cos(psi), sin(Double.pi / 3) * sin(psi), cos(Double.pi / 3))
+                let ring = (index - 1) / 6
+                let m = (index - 1) % 6
+                let beta = tilts[ring]
+                let psi = Double(2 * m + ring % 2) * Double.pi / 6
+                let forward = SIMD3(sin(beta) * cos(psi), sin(beta) * sin(psi), cos(beta))
                 yaw = atan2(forward.x, forward.z)
                 pitch = -asin(min(1, max(-1, forward.y)))
             }
@@ -135,7 +159,7 @@ nonisolated enum ERP180Rig {
             let down = rotation.columns.1
             let forward = rotation.columns.2
             return ERP180RigView(
-                index: index,
+                preset: preset, index: index,
                 yawRadians: yaw,
                 pitchRadians: pitch,
                 forward: forward,

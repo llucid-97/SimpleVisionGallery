@@ -116,7 +116,7 @@ nonisolated enum ERP180CropResampler {
                             size: size,
                             sourceWidth: sourceWidth,
                             sourceHeight: sourceHeight,
-                            rotation: rotation,
+                            rotation: rotation, focalLengthPx: view.preset.focalLengthPx,
                             source: source,
                             destination: destination,
                             mask: maskBuffer
@@ -127,7 +127,7 @@ nonisolated enum ERP180CropResampler {
                         size: size,
                         sourceWidth: sourceWidth,
                         sourceHeight: sourceHeight,
-                        rotation: rotation,
+                        rotation: rotation, focalLengthPx: view.preset.focalLengthPx,
                         source: source,
                         destination: destination,
                         mask: nil
@@ -162,6 +162,7 @@ nonisolated enum ERP180CropResampler {
         sourceWidth: Int,
         sourceHeight: Int,
         rotation: simd_double3x3,
+        focalLengthPx: Double,
         source: UnsafeBufferPointer<UInt8>,
         destination: UnsafeMutableBufferPointer<UInt8>,
         mask: UnsafeMutableBufferPointer<UInt8>?
@@ -174,8 +175,8 @@ nonisolated enum ERP180CropResampler {
         DispatchQueue.concurrentPerform(iterations: size) { row in
             let v = Double(row)
             for column in 0..<size {
-                let a = ((Double(column) + 0.5) - ERP180Spec.principalPoint) / ERP180Spec.focalLengthPx
-                let b = ((v + 0.5) - ERP180Spec.principalPoint) / ERP180Spec.focalLengthPx
+                let a = ((Double(column) + 0.5) - ERP180Spec.principalPoint) / focalLengthPx
+                let b = ((v + 0.5) - ERP180Spec.principalPoint) / focalLengthPx
                 let local = SIMD3(a, b, 1) / sqrt(a * a + b * b + 1)
                 let world = rotation * local
                 let outputPixel = row * size + column
