@@ -188,9 +188,27 @@ struct SharpPortalRealityView: View {
         textureCoordinates.reserveCapacity(tiles.count * 4)
         indices.reserveCapacity(tiles.count * 6)
 
-        // Exported corners already face -Z. Move the aperture to the origin.
         let translation = SIMD3(-apertureCenter.x, -apertureCenter.y, asset.apertureDepthMeters)
+
+        // Independent plane fits can disagree along a shared edge. Off-axis
+        // that exposes the backdrop. Average positions within this depth layer
+        // only, keeping separate vertices for the unrelated atlas UVs.
+        var corners: [SIMD2<Int>: SIMD4<Float>] = [:]
+        corners.reserveCapacity(tiles.count)
         for tile in tiles {
+            let x = tile.tileX, y = tile.tileY
+            corners[[x, y], default: .zero] += SIMD4(tile.topLeftMeters, 1)
+            corners[[x + 1, y], default: .zero] += SIMD4(tile.topRightMeters, 1)
+            corners[[x, y + 1], default: .zero] += SIMD4(tile.bottomLeftMeters, 1)
+            corners[[x + 1, y + 1], default: .zero] += SIMD4(tile.bottomRightMeters, 1)
+        }
+        func position(_ x: Int, _ y: Int) -> SIMD3<Float> {
+            // Every lookup corresponds to a corner accumulated above.
+            let sum = corners[[x, y]]!
+            return SIMD3(sum.x, sum.y, sum.z) / sum.w + translation
+        }
+        for tile in tiles {
+            let x = tile.tileX, y = tile.tileY
             let u0 = tile.uvOrigin.x
             let v0 = tile.uvOrigin.y
             let u1 = u0 + tile.uvSize.x
@@ -198,10 +216,10 @@ struct SharpPortalRealityView: View {
             let first = UInt32(positions.count)
 
             // Counter-clockwise from the viewer (+Z): bottom-left, bottom-right,
-            // top-right, top-left. X is never reflected.
+            // top-right, top-left. Keep separate indices for the UV seam.
             positions.append(contentsOf: [
-                tile.bottomLeftMeters + translation, tile.bottomRightMeters + translation,
-                tile.topRightMeters + translation, tile.topLeftMeters + translation
+                position(x, y + 1), position(x + 1, y + 1),
+                position(x + 1, y), position(x, y)
             ])
             // The export's Metal UVs map top-left to (u0,v0) and bottom-right
             // to (u1,v1). RealityKit's bottom-left UV origin requires 1-v.
@@ -288,12 +306,11 @@ struct SharpPortalRealityView: View {
         guard requestedMipLevels > 0 else { throw PortalViewError.unsupportedAtlas }
         let outputFormat: MTLPixelFormat
         switch source.pixelFormat {
-        case .rgba16Float, .rgba8Unorm:
+        case .rgba16Float, .rgba8Unorm, .rgba8Unorm_srgb:
+            // Preserve the transfer function. Metal decodes on read and encodes
+            // on write for sRGB, so RealityKit filters in linear light. Untagged
+            // UNORM is linear and loses most of the codes near black.
             outputFormat = source.pixelFormat
-        case .rgba8Unorm_srgb:
-            // Metal decodes RGB on read and leaves alpha linear. Keep the
-            // straight-alpha texture linear through TextureResource and UnlitMaterial.
-            outputFormat = .rgba8Unorm
         default:
             throw PortalViewError.unsupportedAtlas
         }
@@ -351,8 +368,6 @@ struct SharpPortalRealityView: View {
                                         levels: level..<(level + 1), slices: 0..<1)
             }
         }
-        let inputs = views(of: source)
-        guard inputs.count == actualMipLevels else { throw PortalViewError.textureAllocation }
         var outputs = destination.usage.contains(.shaderWrite) ? views(of: destination) : []
         let directWrite = outputs.count == actualMipLevels
         var intermediate: (any MTLTexture)?
@@ -372,15 +387,17 @@ struct SharpPortalRealityView: View {
         compute.setComputePipelineState(pipeline)
         compute.setBuffer(slotBuffer, offset: 0, index: 1)
         compute.setBytes(&photoSize, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
+        compute.setTexture(source, index: 0)
+        var compact: UInt32 = source.pixelFormat == .rgba8Unorm_srgb ? 1 : 0
+        compute.setBytes(&compact, length: MemoryLayout<UInt32>.size, index: 3)
         let threads = MTLSize(width: 8, height: 8, depth: 1)
         for level in 0..<actualMipLevels {
-            let input = inputs[level]
-            compute.setTexture(input, index: 0)
-            compute.setTexture(outputs[level], index: 1)
+            let output = outputs[level]
+            compute.setTexture(output, index: 1)
             var layout = SIMD2(UInt32(pageStride >> level), UInt32(level))
             compute.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
-            let groups = MTLSize(width: (input.width + threads.width - 1) / threads.width,
-                                 height: (input.height + threads.height - 1) / threads.height, depth: 1)
+            let groups = MTLSize(width: (output.width + threads.width - 1) / threads.width,
+                                 height: (output.height + threads.height - 1) / threads.height, depth: 1)
             compute.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
         }
         compute.endEncoding()
@@ -388,7 +405,7 @@ struct SharpPortalRealityView: View {
         if let intermediate {
             guard let blit = commandBuffer.makeBlitCommandEncoder() else { throw PortalViewError.commandBuffer }
             for level in 0..<actualMipLevels {
-                let size = MTLSize(width: inputs[level].width, height: inputs[level].height, depth: 1)
+                let size = MTLSize(width: outputs[level].width, height: outputs[level].height, depth: 1)
                 blit.copy(from: intermediate, sourceSlice: 0, sourceLevel: level,
                           sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
                           to: destination, destinationSlice: 0, destinationLevel: level,
@@ -414,48 +431,79 @@ struct SharpPortalRealityView: View {
     #include <metal_stdlib>
     using namespace metal;
 
+    // A compact texel may have nonzero RGB even when coverage rounded
+    // to zero. Do not let that energy leak into a partially covered mip.
+    inline float4 tap(texture2d<float, access::read> source, uint2 p, bool compact) {
+        float4 c = source.read(p);
+        if (compact) c.rgb = min(c.rgb, c.a);
+        return c;
+    }
+
+    inline float4 straightTap(texture2d<float, access::read> source, uint2 gid,
+                              uint pageStride, bool compact) {
+        float4 pixel = tap(source, gid, compact);
+        float alpha = pixel.a;
+        float4 color = pixel;
+        // At 1..16 alpha codes a single RGB code can dominate straight
+        // color. Pool coverage locally for these taps and for transparent
+        // edge dilation. Keep the original coverage, even at zero.
+        if (alpha <= (compact ? 16.5f / 255.0f : 1e-6f)) {
+            uint2 start = (gid / pageStride) * pageStride;
+            uint2 end = min(start + pageStride - 1, uint2(source.get_width(), source.get_height()) - 1);
+            // Base samples 2...18 include the shared endpoint. Guards
+            // 0,1 and 19...21 must use the same neighborhood as their copy.
+            if (pageStride == 22 && all(end - start == 21u)) {
+                start += 2;
+                end -= 3;
+            }
+            uint2 center = clamp(gid, start, end);
+            uint2 lo = max(center, start + 1) - 1;
+            uint2 hi = min(center + 1, end);
+            color = 0;
+            for (uint y = lo.y; y <= hi.y; ++y) {
+                for (uint x = lo.x; x <= hi.x; ++x) {
+                    color += tap(source, uint2(x, y), compact);
+                }
+            }
+        }
+        pixel.rgb = color.a > 1e-6f ? color.rgb / color.a : float3(0);
+        return pixel;
+    }
+
     kernel void unpremultiplyAtlas(
-        texture2d<half, access::read> source [[texture(0)]],
-        texture2d<half, access::write> destination [[texture(1)]],
+        texture2d<float, access::read> source [[texture(0)]],
+        texture2d<float, access::write> destination [[texture(1)]],
         constant uint2 &layout [[buffer(0)]],
         device const float2 *photoOrigins [[buffer(1)]],
         constant float2 &photoSize [[buffer(2)]],
+        constant uint &compact [[buffer(3)]],
         uint2 gid [[thread_position_in_grid]]) {
-        if (gid.x >= source.get_width() || gid.y >= source.get_height()) return;
+        uint2 size(destination.get_width(), destination.get_height());
+        if (any(gid >= size)) return;
         uint pageStride = layout.x;
-        half4 pixel = source.read(gid);
-        half alpha = pixel.a;
-        if (alpha > half(0.000001)) {
-            pixel.rgb = pixel.rgb / alpha;
+        uint level = layout.y;
+        uint2 cell = gid / pageStride;
+        float4 pixel;
+        if (level == 0) {
+            pixel = straightTap(source, gid, pageStride, compact);
         } else {
-            // Dilate only one texel, bounded to the current tile slot, so
-            // straight-alpha bilinear edge samples don't acquire a black fringe.
-            uint2 cellMin = (gid / pageStride) * pageStride;
-            uint2 cellMax = min(cellMin + uint2(pageStride - 1),
-                                uint2(source.get_width() - 1, source.get_height() - 1));
-            half3 edgeColor = half3(0.0);
-            half bestAlpha = half(0.000001);
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) continue;
-                    int2 neighbor = int2(gid) + int2(dx, dy);
-                    if (neighbor.x < int(cellMin.x) || neighbor.y < int(cellMin.y) ||
-                        neighbor.x > int(cellMax.x) || neighbor.y > int(cellMax.y)) continue;
-                    half4 sample = source.read(uint2(neighbor));
-                    if (sample.a > bestAlpha) {
-                        bestAlpha = sample.a;
-                        edgeColor = sample.rgb / sample.a;
-                    }
-                }
+            // 22 -> 11: each aligned box belongs to just one page. Reuse
+            // the base reconstruction before filtering so duplicate guard
+            // taps cannot outweigh the interior. No intermediate quantization.
+            float4 sum = 0;
+            float3 fill = 0;
+            for (uint i = 0; i < 4; ++i) {
+                uint2 p = gid * 2 + uint2(i & 1, i >> 1);
+                float4 c = straightTap(source, p, pageStride * 2, compact);
+                sum += float4(c.rgb * c.a, c.a);
+                fill += c.rgb;
             }
-            pixel.rgb = edgeColor;
+            pixel = float4(sum.a > 0 ? sum.rgb / sum.a : fill * 0.25f, sum.a * 0.25f);
         }
         // Unpremultiply using the original alpha. Only fade coverage, never RGB.
-        if (photoSize.x > 0.0f && alpha > 0.0h) {
-            uint columns = (source.get_width() + pageStride - 1) / pageStride;
-            uint2 cell = gid / pageStride;
+        if (photoSize.x > 0.0f && pixel.a > 0.0f) {
+            uint columns = (size.x + pageStride - 1) / pageStride;
             float2 photoOrigin = photoOrigins[cell.y * columns + cell.x];
-            uint level = layout.y;
             uint guardBefore = 2u >> level;
             uint innerSpan = 16u >> level;
             // Map texel centers back to photo pixels before clamping the shared
@@ -464,7 +512,7 @@ struct SharpPortalRealityView: View {
             float2 offset = clamp(local * float(1u << level), 0.5f, float(innerSpan << level) + 0.5f);
             float2 uv = saturate((photoOrigin + offset) / photoSize);
             float2 edge = min(uv, 1.0f - uv);
-            pixel.a *= half(smoothstep(0.0f, 0.04f, min(edge.x, edge.y)));
+            pixel.a *= smoothstep(0.0f, 0.04f, min(edge.x, edge.y));
         }
         destination.write(pixel, gid);
     }
