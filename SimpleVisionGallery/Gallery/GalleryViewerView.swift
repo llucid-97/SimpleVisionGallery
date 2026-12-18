@@ -514,7 +514,8 @@ private struct GalleryViewerPane: View {
                                 .accessibilityIdentifier("gallery-sharp-progress")
                         }
                         if let error = sharp.error {
-                            Text(error).font(.caption).foregroundStyle(.red)
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout.bold()).foregroundStyle(.red)
                                 .accessibilityIdentifier("gallery-sharp-error")
                         }
                     }
@@ -542,7 +543,7 @@ private struct GalleryViewerPane: View {
             if experimentalSharpViewerEnabled { refreshSharpPrefetch() }
             if !experimentalSharpViewerEnabled {
                 clearSharpComparison()
-                await sharp.cancelAndWait(owner: session.id)
+                await sharp.cancelAndWait(owner: session.id, reason: .disabled)
                 guard !Task.isCancelled, requestedKey == loadKey else { return }
             }
             media.setSpatialImagePrefetch(!experimentalSharpViewerEnabled)
@@ -589,12 +590,13 @@ private struct GalleryViewerPane: View {
             sharp.unregisterViewer(owner: session.id)
             clearSharpComparison()
             sharp.closeInlinePortal(owner: session.id)
-            if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
+            if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id, reason: .disappeared) }
             loadedKey = nil
             media.cancel()
             if moveTarget?.sessionID == session.id { moveTarget = nil }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .background { sharp.backgroundViewer(owner: session.id) }
             media.setSceneActive(phase == .active)
             if phase != .active, inlineAppleComparison { clearSharpComparison() }
             refreshPrefetch()
@@ -644,7 +646,7 @@ private struct GalleryViewerPane: View {
             if !enabled {
                 clearSharpComparison()
                 sharp.closeInlinePortal(owner: session.id)
-                sharp.cancel(owner: session.id)
+                sharp.cancel(owner: session.id, reason: .disabled)
             }
         }
         .onChange(of: sharp.presentationToken) { _, token in

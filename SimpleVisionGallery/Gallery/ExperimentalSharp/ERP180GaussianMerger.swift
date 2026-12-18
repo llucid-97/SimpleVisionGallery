@@ -324,6 +324,8 @@ nonisolated public enum ERP180GaussianMerger {
         guard validate(g,crop:crop, preset: preset),a>0 else{return nil}
         let view=preset.views[crop]
         let p=view.rotation*g.mean*a
+        // A valid local mean can overflow Float32 after rotation and alignment.
+        guard Float(p.x).isFinite, Float(p.y).isFinite, Float(p.z).isFinite else { return nil }
         let q=(view.quaternion * g.localQuaternion).normalized
         let qwxyz=canonicalWXYZ(q)
         let s=log(a)
@@ -460,28 +462,30 @@ nonisolated public final class ERP180GaussianSpool {
     /// Append exactly once for each crop. Invalid records are rejected before
     /// spooling; source vertex IDs remain explicit in the internal file.
     public func append(cropID: Int, records: [ERP180LocalGaussian]) throws {
-        guard !finished, (0..<preset.viewCount).contains(cropID), !appended[cropID] else { throw ERP180MergeError.wrongCropCount }
-        appended[cropID]=true
-        counts[cropID] = records.count
-        maps[cropID] = ERP180GaussianMerger.evidenceMap(for: records, crop: cropID, preset: preset)
-        let handle = try FileHandle(forWritingTo: files[cropID])
-        defer { try? handle.close() }
-        for start in stride(from:0,to:records.count,by:4096) {
-            try Task.checkCancellation()
-            var buffer = Data(); buffer.reserveCapacity(min(4096,records.count-start)*64)
-            for (localIndex,record) in records[start..<min(start+4096,records.count)].enumerated() {
-                let vertexID=start+localIndex
-                guard record.fields.allSatisfy(\.isFinite) else {passOneRejections.invalid += 1;continue}
-                guard ERP180GaussianMerger.validate(record,crop:cropID, preset: preset) else {
-                    passOneRejections.geometry += 1
-                    if simd_length(record.mean)>0 && (preset.views[cropID].rotation*record.mean).z<=0 {passOneRejections.back += 1}else{passOneRejections.crop += 1}
-                    continue
+        try autoreleasepool {
+            guard !finished, (0..<preset.viewCount).contains(cropID), !appended[cropID] else { throw ERP180MergeError.wrongCropCount }
+            appended[cropID]=true
+            counts[cropID] = records.count
+            maps[cropID] = ERP180GaussianMerger.evidenceMap(for: records, crop: cropID, preset: preset)
+            let handle = try FileHandle(forWritingTo: files[cropID])
+            defer { try? handle.close() }
+            for start in stride(from:0,to:records.count,by:4096) {
+                try Task.checkCancellation()
+                var buffer = Data(); buffer.reserveCapacity(min(4096,records.count-start)*64)
+                for (localIndex,record) in records[start..<min(start+4096,records.count)].enumerated() {
+                    let vertexID=start+localIndex
+                    guard record.fields.allSatisfy(\.isFinite) else {passOneRejections.invalid += 1;continue}
+                    guard ERP180GaussianMerger.validate(record,crop:cropID, preset: preset) else {
+                        passOneRejections.geometry += 1
+                        if simd_length(record.mean)>0 && (preset.views[cropID].rotation*record.mean).z<=0 {passOneRejections.back += 1}else{passOneRejections.crop += 1}
+                        continue
+                    }
+                    var vertexBits=UInt64(vertexID).littleEndian;withUnsafeBytes(of:&vertexBits){buffer.append(contentsOf:$0)}
+                    for f in record.fields { var bits = f.bitPattern.littleEndian; withUnsafeBytes(of: &bits) { buffer.append(contentsOf: $0) } }
+                    validCounts[cropID] += 1;spooledCounts[cropID] += 1
                 }
-                var vertexBits=UInt64(vertexID).littleEndian;withUnsafeBytes(of:&vertexBits){buffer.append(contentsOf:$0)}
-                for f in record.fields { var bits = f.bitPattern.littleEndian; withUnsafeBytes(of: &bits) { buffer.append(contentsOf: $0) } }
-                validCounts[cropID] += 1;spooledCounts[cropID] += 1
+                try handle.write(contentsOf: buffer)
             }
-            try handle.write(contentsOf: buffer)
         }
     }
 

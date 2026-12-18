@@ -3,11 +3,13 @@ import Combine
 import CompositorServices
 import CoreGraphics
 import CoreImage
+import CoreML
 import Darwin
 import Foundation
 import ImageIO
 import Metal
 import Observation
+import os
 @preconcurrency import Photos
 import SplatCore
 import SwiftUI
@@ -27,7 +29,7 @@ struct BakedSharpPortal: Sendable {
 
 enum ExperimentalSharpDiagnostics {
     enum Event: Int, Sendable {
-        case conversion = 1, presentation, cache_reject_limit, memoryWarning
+        case conversion = 1, presentation, cache_reject_limit, memoryWarning, erp_crop, erp_start, erp_cancel, erp_error, erp_finish
     }
 
     enum Outcome: Int, Sendable {
@@ -74,25 +76,88 @@ enum ExperimentalSharpDiagnostics {
             "\(stages.uploadMs),\(totalMs),\(Double(estimatedBytes) / 1_048_576)," +
             "\(cacheEntries),\(cacheRejected ? 1 : 0)\n"
         ).utf8)
-        queue.async {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("sharp-portal-diag.log")
-            guard line.count <= fileLimit else { return }
-            do {
-                if !didWrite || !FileManager.default.fileExists(atPath: url.path) {
-                    try line.write(to: url, options: .atomic)
-                    didWrite = true
-                    return
-                }
-                let file = try FileHandle(forWritingTo: url)
-                defer { try? file.close() }
-                if try file.seekToEnd() + UInt64(line.count) > UInt64(fileLimit) {
-                    try file.truncate(atOffset: 0)
-                    try file.seek(toOffset: 0)
-                }
-                try file.write(contentsOf: line)
-            } catch {
-                // Diagnostics must never interrupt presentation.
+        queue.async { append(line) }
+    }
+
+    // CSV v2, event 5: version,event,cropIndex,cropCount,physFootprintMiB,availMemMiB,cropMs.
+    // Crop indexes are zero-based. A failed footprint query is recorded as -1.
+    nonisolated static func recordERPCrop(cropIndex: Int, cropCount: Int, cropMs: Double) {
+        let (footprintMiB, availableMiB) = memoryMiB()
+        let line = Data("2,\(Event.erp_crop.rawValue),\(cropIndex),\(cropCount),\(footprintMiB),\(availableMiB),\(cropMs)\n".utf8)
+        // Complete the write before the next prediction can hit memory pressure.
+        queue.sync { append(line) }
+    }
+
+    // ERP work is serialized. Each start has one terminal row, including cache hits.
+    nonisolated static func recordERP(_ event: Event, _ fields: [Int]) {
+        var values = [2, event.rawValue] + fields
+        if event == .erp_error {
+            let (footprint, available) = memoryMiB()
+            values += [Int(footprint), Int(available)]
+        }
+        let line = Data((values.map(String.init).joined(separator: ",") + "\n").utf8)
+        queue.sync { append(line) }
+    }
+
+    nonisolated static func errorCodes(_ error: Error) -> [Int] {
+        if let export = error as? SharpGaussianExport.ExportError {
+            switch export {
+            case .nonFiniteValue(let field, _): return [1, field == "opacities" ? 1 : 2]
+            case .invalidCovariance: return [1, 3]
+            case .invalidShape: return [1, 4]
+            case .invalidCamera: return [1, 5]
+            case .unsupportedDataType: return [1, 6]
+            @unknown default: return [1, 0]
             }
+        }
+        let ns = error as NSError
+        switch error {
+        case is SharpImageConverter.ConversionError: return [2, ns.code]
+        case is ERP180ResamplingError: return [3, ns.code]
+        case is ERP180MergeError: return [4, ns.code]
+        case is ERP180PipelineError: return [5, ns.code]
+        default:
+            switch ns.domain {
+            case MLModelError.errorDomain: return [6, ns.code]
+            case NSCocoaErrorDomain: return [7, ns.code]
+            case NSPOSIXErrorDomain: return [8, ns.code]
+            default: return [0, ns.code]
+            }
+        }
+    }
+
+    nonisolated private static func memoryMiB() -> (Double, Double) {
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        let footprintMiB = result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
+        let availableMiB = Double(os_proc_available_memory()) / 1_048_576
+        return (footprintMiB, availableMiB)
+    }
+
+    nonisolated private static func append(_ line: Data) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("sharp-portal-diag.log")
+        guard line.count <= fileLimit else { return }
+        do {
+            if !didWrite || !FileManager.default.fileExists(atPath: url.path) {
+                try line.write(to: url, options: .atomic)
+                didWrite = true
+                return
+            }
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            if try file.seekToEnd() + UInt64(line.count) > UInt64(fileLimit) {
+                try file.truncate(atOffset: 0)
+                try file.seek(toOffset: 0)
+            }
+            try file.write(contentsOf: line)
+        } catch {
+            // Diagnostics must never interrupt presentation.
         }
     }
 }
@@ -148,6 +213,27 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let directory: URL
         let ply: URL
         let bytes: Int
+        let retained: Int
+    }
+
+    enum CancelReason: Int {
+        case unexpected = 0, navigation, inlineSwitch, disappeared, background, disabled
+        case vaultLock, photosRevoked, hidden, vaultChanged, photosChanged
+    }
+
+    private var cancelReason: CancelReason?
+    private let cropIndex = Mutex(-1)
+
+    private func cancelWork(_ reason: CancelReason) {
+        guard let work, !work.isCancelled else { return }
+        cancelReason = reason
+        work.cancel()
+    }
+
+    func backgroundViewer(owner: UUID) {
+        if (pendingRequest ?? request)?.owner == owner, state == nil {
+            cancelWork(.background)
+        }
     }
 
     private struct Request {
@@ -282,15 +368,15 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
         let notifications = NotificationCenter.default
         notifications.publisher(for: .galleryVaultWillLock).sink { [weak self] _ in
-            self?.invalidate { $0.vaultID != nil }
+            self?.invalidate(reason: .vaultLock) { $0.vaultID != nil }
             self?.unloadAfterPrefetch(preservingForeground: true)
         }.store(in: &subscriptions)
         notifications.publisher(for: .galleryPhotosAccessDidRevoke).sink { [weak self] _ in
-            self?.invalidate { $0.vaultID == nil }
+            self?.invalidate(reason: .photosRevoked) { $0.vaultID == nil }
         }.store(in: &subscriptions)
         notifications.publisher(for: .galleryVaultDidHideItems).sink { [weak self] note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
-            self?.invalidate { ids.contains($0.id) }
+            self?.invalidate(reason: .hidden) { ids.contains($0.id) }
         }.store(in: &subscriptions)
         GalleryVaultService.shared.$records.sink { [weak self] records in
             guard let self else { return }
@@ -299,7 +385,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             guard !sources.isEmpty else { return }
             let wanted = Set(sources.compactMap(\.vaultID))
             let live = Set(records.lazy.filter { wanted.contains($0.id) }.map { Source(.vault($0)) })
-            self.invalidate { $0.vaultID != nil && !live.contains($0) }
+            self.invalidate(reason: .vaultChanged) { $0.vaultID != nil && !live.contains($0) }
         }.store(in: &subscriptions)
         notifications.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
             self?.revalidatePhotos()
@@ -332,7 +418,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let photos = sources.filter { $0.vaultID == nil }
         guard !photos.isEmpty else { return }
         let visible = Self.visiblePhotos(ids: photos.map(\.id))
-        invalidate { $0.vaultID == nil && !visible.contains($0) }
+        invalidate(reason: .photosChanged) { $0.vaultID == nil && !visible.contains($0) }
     }
 
     private static func visiblePhotos(ids: [String]) -> Set<Source> {
@@ -362,7 +448,8 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         if inlinePortalOwner == owner { closeInlinePortal(owner: owner) }
         if activeViewers.remove(owner) != nil, activeViewerCount == 0 {
             portalBaker = nil
-            work?.cancel()
+            // A temporary inactive phase retires 2D demand only. The owner
+            // explicitly cancels ERP on background or disappearance.
             unloadAfterPrefetch()
         } else {
             reconcilePrefetch()
@@ -396,13 +483,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func disableSharp() {
-        guard !activeViewers.isEmpty || !portalAssetCache.isEmpty || inlinePortalOwner != nil else { return }
+        guard work != nil || !activeViewers.isEmpty || !portalAssetCache.isEmpty || inlinePortalOwner != nil else { return }
         activeViewers.removeAll()
         resetPrefetch()
     }
 
     private func resetPrefetch() {
-        work?.cancel()
+        cancelWork(.disabled)
         if inlinePortalOwner != nil { clearInlinePortal() }
         discardLookahead()
     }
@@ -414,15 +501,19 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func discardLookahead(preservingForeground: Bool = false) {
-        portalBaker = nil
         readyViewers.removeAll()
         prefetchDemand.removeAll()
         prefetchOwners.removeAll()
         failedPrefetches.removeAll()
+        evictPortalLookahead()
+        unloadAfterPrefetch(preservingForeground: preservingForeground)
+    }
+
+    private func evictPortalLookahead() {
+        portalBaker = nil
         portalAssetCache.removeAll()
         portalUsageOrder.removeAll()
         portalCacheEpoch += 1
-        unloadAfterPrefetch(preservingForeground: preservingForeground)
     }
 
     private func stopPrefetch(discardResult: Bool = false, includingPromoted: Bool = false) {
@@ -434,8 +525,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     // Wait for exports already in flight, then unload. A warning may arrive
     // during a cold foreground conversion, which must finish before unloading.
     @discardableResult
-    private func unloadAfterPrefetch(preservingForeground: Bool = false) -> Task<Void, Never> {
+    private func unloadAfterPrefetch(preservingForeground: Bool = false) -> Task<Void, Never>? {
         stopPrefetch(discardResult: true)
+        // ERP owns model cleanup until its crop loop has drained.
+        guard work == nil else { return nil }
         let foreground = preservingForeground ? inlinePortalWork : nil
         let previous = unloadTask
         if let previous, foreground == nil { return previous }
@@ -464,7 +557,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let token = UUID()
         comparisonToken = token
         comparisonOwner = owner
-        await unloadAfterPrefetch().value
+        await unloadAfterPrefetch()?.value
         await inlinePortalWork?.value
         return !Task.isCancelled && comparisonToken == token && comparisonOwner == owner
     }
@@ -580,7 +673,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         return true
     }
 
-    private func invalidate(where matches: (Source) -> Bool) {
+    private func invalidate(reason: CancelReason, where matches: (Source) -> Bool) {
         for owner in prefetchOwners {
             prefetchDemand[owner]?.removeAll { matches(Source($0)) }
         }
@@ -593,10 +686,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         for key in portalUsageOrder.filter({ matches($0.source) }) { evictPortal(key) }
         failedPrefetches = failedPrefetches.filter { !matches($0.source) }
         if let pendingRequest, matches(pendingRequest.key.source) {
-            cancel(owner: pendingRequest.owner)
+            cancel(owner: pendingRequest.owner, reason: reason)
         }
         if let request, matches(request.key.source) {
-            cancel(owner: request.owner)
+            cancel(owner: request.owner, reason: reason)
             revokeWorkspace(request.directory)
         }
         for key in usageOrder.filter({ matches($0.source) }) { evict(key) }
@@ -616,7 +709,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     func retireForNavigation(owner: UUID, photoKey: String?) {
         if inlinePortalOwner == owner, inlinePortalPhotoKey != photoKey { clearInlinePortal() }
         if let immersive = pendingRequest ?? request, immersive.owner == owner, immersive.photoKey != photoKey {
-            cancel(owner: owner)
+            cancel(owner: owner, reason: .navigation)
         }
     }
 
@@ -628,7 +721,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         retireForNavigation(owner: owner, photoKey: item.cacheKey)
         guard !inlinePortalBlocked(for: owner) else { return }
         if pendingRequest?.owner == owner || request?.owner == owner {
-            await cancelAndWait(owner: owner)
+            await cancelAndWait(owner: owner, reason: .inlineSwitch)
         }
         guard !Task.isCancelled, isCurrent(), work == nil, state == nil, inlinePortalOwner == nil,
               item.mediaType == .image, activeViewers.contains(owner), Self.prefetchEnabled else { return }
@@ -866,10 +959,15 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
         let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
                            directory: directory, dismiss: dismiss, media: media)
+        evictPortalLookahead()
         let drain = unloadAfterPrefetch()
         let previousDismissal = beginDismissal()
         pendingRequest = next
         status = "Preparing SHARP scene…"
+        cancelReason = nil
+        cropIndex.withLock { $0 = -1 }
+        let started = ContinuousClock.now
+        ExperimentalSharpDiagnostics.recordERP(.erp_start, [preset.viewCount])
         work = Task {
             defer {
                 work = nil
@@ -879,7 +977,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 if cache[key]?.directory != directory { try? FileManager.default.removeItem(at: directory) }
             }
             do {
-                await drain.value
+                await drain?.value
                 await previousDismissal?.value
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
@@ -888,26 +986,43 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 await media.beginSharpMemoryAdmission(for: item)
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
-                try await prepareScene(item: item, request: next, model: model)
+                let retained = try await prepareScene(item: item, request: next, model: model)
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
                 await openPresentation(token: token, open: open)
-            } catch is CancellationError {
-                // Navigation and privacy changes cancel the current request.
+                try Task.checkCancellation()
+                ExperimentalSharpDiagnostics.recordERP(.erp_finish, [
+                    Int(ExperimentalSharpDiagnostics.elapsed(since: started)), retained
+                ])
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                let index = cropIndex.withLock { $0 }
+                if Task.isCancelled || error is CancellationError {
+                    let reason = cancelReason ?? .unexpected
+                    ExperimentalSharpDiagnostics.recordERP(.erp_cancel, [reason.rawValue, index])
+                    if reason == .unexpected || reason == .background {
+                        self.error = "180° generation stopped. Try again."
+                    }
+                } else {
+                    ExperimentalSharpDiagnostics.recordERP(.erp_error,
+                        ExperimentalSharpDiagnostics.errorCodes(error) + [index])
+                    if error is SharpGaussianExport.ExportError, index >= 0 {
+                        self.error = "SHARP couldn’t decode crop \(index + 1) of \(preset.viewCount). Try again."
+                    } else {
+                        self.error = error.localizedDescription
+                    }
+                }
             }
         }
         return true
     }
 
-    private func prepareScene(item: GalleryMediaItem, request: Request, model: URL) async throws {
+    private func prepareScene(item: GalleryMediaItem, request: Request, model: URL) async throws -> Int {
         let key = request.key
         if let cached = cache[key], FileManager.default.fileExists(atPath: cached.ply.path),
            FileManager.default.fileExists(atPath: cached.ply.deletingPathExtension().appendingPathExtension("camera.json").path) {
             touch(key)
             pendingScene = cached.ply
-            return
+            return cached.retained
         }
         evict(key)
         let progress: @Sendable (String) -> Void = { message in
@@ -924,12 +1039,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete])
-            let url = try await Self.generateERP(image: image, model: model, directory: request.directory,
-                                                preset: key.preset, converter: converter, progress: progress)
+            let (url, retained) = try await Self.generateERP(image: consume image, model: model, directory: request.directory,
+                                                preset: key.preset, converter: converter, cropIndex: cropIndex, progress: progress)
             try Task.checkCancellation()
             try verifyAccess(to: key.source)
-            try remember(url, directory: request.directory, for: key)
+            try remember(url, directory: request.directory, retained: retained, for: key)
             pendingScene = url
+            return retained
         } catch {
             await converter.unloadModel()
             throw error
@@ -1078,24 +1194,24 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         _ = beginDismissal()
     }
 
-    func cancel(owner: UUID) {
+    func cancel(owner: UUID, reason: CancelReason) {
         if statusOwner == owner {
             statusOwner = nil
             status = nil
             error = nil
-            work?.cancel()
+            cancelWork(reason)
             if work != nil { stopPrefetch() }
         }
         if request?.owner == owner { close() }
     }
 
-    func cancelAndWait(owner: UUID) async {
+    func cancelAndWait(owner: UUID, reason: CancelReason) async {
         // The load task can run before SwiftUI delivers the settings change.
         if !Self.prefetchEnabled { disableSharp() }
         let activeWork = (statusOwner == owner || request?.owner == owner || pendingRequest?.owner == owner) ? work : nil
         closeInlinePortal(owner: owner)
         let pendingInlineCleanup = inlinePortalCleanup
-        cancel(owner: owner)
+        cancel(owner: owner, reason: reason)
         await activeWork?.value
         await pendingInlineCleanup?.value
         await unloadTask?.value
@@ -1170,7 +1286,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
     }
 
-    private func remember(_ ply: URL, directory: URL, for key: CacheKey) throws {
+    private func remember(_ ply: URL, directory: URL, retained: Int, for key: CacheKey) throws {
         let camera = ply.deletingPathExtension().appendingPathExtension("camera.json")
         let plyBytes = try ply.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let cameraBytes = try camera.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -1180,7 +1296,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 cache.values.reduce(bytes, { $0 + $1.bytes }) > Self.cacheByteLimit {
             evict(oldest)
         }
-        cache[key] = CachedScene(directory: directory, ply: ply, bytes: bytes)
+        cache[key] = CachedScene(directory: directory, ply: ply, bytes: bytes, retained: retained)
         touch(key)
     }
 
@@ -1241,16 +1357,22 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     @concurrent
-    nonisolated private static func generateERP(image: CGImage, model: URL, directory: URL, preset: ERP180RigPreset,
-                                              converter: SharpImageConverter,
-                                              progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+    nonisolated private static func generateERP(image: consuming CGImage, model: URL, directory: URL, preset: ERP180RigPreset,
+                                              converter: SharpImageConverter, cropIndex: borrowing Mutex<Int>,
+                                              progress: @escaping @Sendable (String) -> Void) async throws -> (URL, Int) {
         try Task.checkCancellation()
         let ply = directory.appendingPathComponent("scene.ply")
         var crop = 0
         let result = try await ERP180Pipeline.generate(
-            erp: image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
+            erp: consume image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
             model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
-            preset: preset, maxSplats: nil, inferenceDidFinish: {
+            preset: preset, maxSplats: nil,
+            cropWillStart: { index in cropIndex.withLock { $0 = index } },
+            cropDidSpool: { index, count, ms in
+                ExperimentalSharpDiagnostics.recordERPCrop(cropIndex: index, cropCount: count, cropMs: ms)
+                if index + 1 == count { cropIndex.withLock { $0 = -2 } }
+            },
+            inferenceDidFinish: {
                 await converter.unloadModel()
                 progress("Merging 180° scene…")
             }
@@ -1260,10 +1382,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             let cloud = try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
                 sourceImage: "photo", modelURL: model, keepModelLoaded: true)
             try Task.checkCancellation()
-            return try localGaussians(from: cloud)
+            return try autoreleasepool { try localGaussians(from: cloud) }
         }
         try FileManager.default.removeItem(at: result.manifestURL)
-        return result.plyURL
+        return (result.plyURL, result.diagnostics.retainedCounts.reduce(0, +))
     }
 
     nonisolated private static func localGaussians(from cloud: SharpGaussianCloud) throws -> [ERP180LocalGaussian] {

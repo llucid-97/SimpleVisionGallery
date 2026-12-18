@@ -23,53 +23,55 @@ nonisolated struct ERP180PreparedImage {
     let height: Int
     let rgb8: [UInt8]
 
-    static func prepare(_ image: CGImage) throws -> ERP180PreparedImage {
-        let width = image.width
-        let height = image.height
-        guard width > 0, height > 0 else { throw ERP180ResamplingError.invalidDimensions }
+    static func prepare(_ image: consuming CGImage) throws -> ERP180PreparedImage {
+        try autoreleasepool {
+            let width = image.width
+            let height = image.height
+            guard width > 0, height > 0 else { throw ERP180ResamplingError.invalidDimensions }
 
-        let pixelCount = width.multipliedReportingOverflow(by: height)
-        guard !pixelCount.overflow, pixelCount.partialValue <= Int.max / 4 else {
-            throw ERP180ResamplingError.invalidDimensions
-        }
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-        let bytesPerRow = width * 4
-        var rgba = [UInt8](repeating: 0, count: pixelCount.partialValue * 4)
-        let info = CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let rendered = rgba.withUnsafeMutableBytes { storage -> Bool in
-            guard let baseAddress = storage.baseAddress,
-                  let context = CGContext(
-                    data: baseAddress,
-                    width: width,
-                    height: height,
-                    bitsPerComponent: 8,
-                    bytesPerRow: bytesPerRow,
-                    space: colorSpace,
-                    bitmapInfo: info.rawValue
-                  ) else { return false }
-
-            // CGImage drawing into a bitmap context already writes row zero as the
-            // source's top row. Keep the default transform to preserve ERP row order.
-            context.interpolationQuality = .none
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard rendered else { throw ERP180ResamplingError.sourceConversionFailed }
-
-        // The RGBA context stores premultiplied RGB. Blend over exact sRGB 0.5, then
-        // quantize once to RGB8 using floor(255*c + 0.5).
-        var rgb = [UInt8](repeating: 0, count: pixelCount.partialValue * 3)
-        for pixel in 0..<pixelCount.partialValue {
-            let source = pixel * 4
-            let target = pixel * 3
-            let alpha = Double(rgba[source + 3]) / 255.0
-            for channel in 0..<3 {
-                let premultiplied = Double(rgba[source + channel]) / 255.0
-                let composited = premultiplied + 0.5 * (1 - alpha)
-                rgb[target + channel] = UInt8(min(255, max(0, floor(composited * 255 + 0.5))))
+            let pixelCount = width.multipliedReportingOverflow(by: height)
+            guard !pixelCount.overflow, pixelCount.partialValue <= Int.max / 4 else {
+                throw ERP180ResamplingError.invalidDimensions
             }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            let bytesPerRow = width * 4
+            var rgba = [UInt8](repeating: 0, count: pixelCount.partialValue * 4)
+            let info = CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let rendered = rgba.withUnsafeMutableBytes { storage -> Bool in
+                guard let baseAddress = storage.baseAddress,
+                      let context = CGContext(
+                        data: baseAddress,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: colorSpace,
+                        bitmapInfo: info.rawValue
+                      ) else { return false }
+
+                // CGImage drawing into a bitmap context already writes row zero as the
+                // source's top row. Keep the default transform to preserve ERP row order.
+                context.interpolationQuality = .none
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            guard rendered else { throw ERP180ResamplingError.sourceConversionFailed }
+
+            // The RGBA context stores premultiplied RGB. Blend over exact sRGB 0.5, then
+            // quantize once to RGB8 using floor(255*c + 0.5).
+            var rgb = [UInt8](repeating: 0, count: pixelCount.partialValue * 3)
+            for pixel in 0..<pixelCount.partialValue {
+                let source = pixel * 4
+                let target = pixel * 3
+                let alpha = Double(rgba[source + 3]) / 255.0
+                for channel in 0..<3 {
+                    let premultiplied = Double(rgba[source + channel]) / 255.0
+                    let composited = premultiplied + 0.5 * (1 - alpha)
+                    rgb[target + channel] = UInt8(min(255, max(0, floor(composited * 255 + 0.5))))
+                }
+            }
+            return ERP180PreparedImage(width: width, height: height, rgb8: rgb)
         }
-        return ERP180PreparedImage(width: width, height: height, rgb8: rgb)
     }
 }
 
@@ -95,23 +97,35 @@ nonisolated enum ERP180CropResampler {
         view: ERP180RigView,
         includeValidityMask: Bool = true
     ) throws -> ERP180Crop {
-        let sourceWidth = prepared.width
-        let sourceHeight = prepared.height
-        guard sourceWidth > 0, sourceHeight > 0,
-              prepared.rgb8.count == sourceWidth * sourceHeight * 3 else {
-            throw ERP180ResamplingError.invalidDimensions
-        }
+        try autoreleasepool {
+            let sourceWidth = prepared.width
+            let sourceHeight = prepared.height
+            guard sourceWidth > 0, sourceHeight > 0,
+                  prepared.rgb8.count == sourceWidth * sourceHeight * 3 else {
+                throw ERP180ResamplingError.invalidDimensions
+            }
 
-        let size = ERP180Spec.cropSize
-        let cropPixelCount = size * size
-        var output = [UInt8](repeating: 0, count: cropPixelCount * 3)
-        var mask = includeValidityMask ? [UInt8](repeating: 0, count: cropPixelCount) : nil
-        let rotation = view.rotation
+            let size = ERP180Spec.cropSize
+            let cropPixelCount = size * size
+            var output = [UInt8](repeating: 0, count: cropPixelCount * 3)
+            var mask = includeValidityMask ? [UInt8](repeating: 0, count: cropPixelCount) : nil
+            let rotation = view.rotation
 
-        prepared.rgb8.withUnsafeBufferPointer { source in
-            output.withUnsafeMutableBufferPointer { destination in
-                if includeValidityMask {
-                    mask!.withUnsafeMutableBufferPointer { maskBuffer in
+            prepared.rgb8.withUnsafeBufferPointer { source in
+                output.withUnsafeMutableBufferPointer { destination in
+                    if includeValidityMask {
+                        mask!.withUnsafeMutableBufferPointer { maskBuffer in
+                            renderRows(
+                                size: size,
+                                sourceWidth: sourceWidth,
+                                sourceHeight: sourceHeight,
+                                rotation: rotation, focalLengthPx: view.preset.focalLengthPx,
+                                source: source,
+                                destination: destination,
+                                mask: maskBuffer
+                            )
+                        }
+                    } else {
                         renderRows(
                             size: size,
                             sourceWidth: sourceWidth,
@@ -119,42 +133,32 @@ nonisolated enum ERP180CropResampler {
                             rotation: rotation, focalLengthPx: view.preset.focalLengthPx,
                             source: source,
                             destination: destination,
-                            mask: maskBuffer
+                            mask: nil
                         )
                     }
-                } else {
-                    renderRows(
-                        size: size,
-                        sourceWidth: sourceWidth,
-                        sourceHeight: sourceHeight,
-                        rotation: rotation, focalLengthPx: view.preset.focalLengthPx,
-                        source: source,
-                        destination: destination,
-                        mask: nil
-                    )
                 }
             }
-        }
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-        let provider = CGDataProvider(data: Data(output) as CFData)
-        guard let provider,
-              let cropImage = CGImage(
-                width: size,
-                height: size,
-                bitsPerComponent: 8,
-                bitsPerPixel: 24,
-                bytesPerRow: size * 3,
-                space: colorSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-              ) else {
-            throw ERP180ResamplingError.cropImageCreationFailed
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            let provider = CGDataProvider(data: Data(output) as CFData)
+            guard let provider,
+                  let cropImage = CGImage(
+                    width: size,
+                    height: size,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 24,
+                    bytesPerRow: size * 3,
+                    space: colorSpace,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                  ) else {
+                throw ERP180ResamplingError.cropImageCreationFailed
+            }
+            return ERP180Crop(image: cropImage, validityMask: mask, rgb8: output)
         }
-        return ERP180Crop(image: cropImage, validityMask: mask, rgb8: output)
     }
 
     private static func renderRows(
