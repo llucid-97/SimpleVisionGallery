@@ -22,6 +22,33 @@ struct BakedSharpPortal: Sendable {
     }
 }
 
+enum ExperimentalSharpDiagnostics {
+    private static let queue = DispatchQueue(label: "gallery.sharp.diagnostics", qos: .utility)
+
+    // Only fixed descriptions and numeric fields. System error text can contain paths.
+    static func record(_ event: String) {
+        queue.async {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("sharp-portal-diag.log")
+            let line = Data("\(Int(Date().timeIntervalSince1970)) \(event)\n".utf8)
+            guard line.count <= 64 * 1024 else { return }
+            do {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    try line.write(to: url)
+                    return
+                }
+                let file = try FileHandle(forWritingTo: url)
+                defer { try? file.close() }
+                if try file.seekToEnd() + UInt64(line.count) > 64 * 1024 {
+                    try file.truncate(atOffset: 0)
+                }
+                try file.write(contentsOf: line)
+            } catch {
+                // Diagnostics must never interrupt presentation.
+            }
+        }
+    }
+}
+
 enum ExperimentalSharpSpace {
     static let id = "gallery-experimental-sharp"
 }
@@ -119,6 +146,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var openingTask: Task<Bool, Never>?
     private var dismissalTask: Task<Void, Never>?
     private var inlinePortalAsset: BakedSharpPortal?
+    private var inlinePortalUploading = false
     private var inlinePortalOwner: UUID?
     private var inlinePortalPhotoKey: String?
     private var inlinePortalSource: Source?
@@ -214,7 +242,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             self?.revalidatePhotos()
         }.store(in: &subscriptions)
         notifications.publisher(for: UIApplication.didReceiveMemoryWarningNotification).sink { [weak self] _ in
-            self?.resetPrefetch()
+            self?.handleMemoryWarning()
         }.store(in: &subscriptions)
         notifications.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -310,19 +338,31 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func resetPrefetch() {
+        work?.cancel()
+        if inlinePortalOwner != nil { clearInlinePortal() }
+        discardLookahead()
+    }
+
+    private func handleMemoryWarning() {
+        ExperimentalSharpDiagnostics.record(
+            "memory_warning activeInlinePortal=\(inlinePortalOwner != nil) cacheEntries=\(portalAssetCache.count)"
+        )
+        discardLookahead()
+    }
+
+    private func discardLookahead() {
         readyViewers.removeAll()
         prefetchDemand.removeAll()
         prefetchOwners.removeAll()
         failedPrefetches.removeAll()
         portalAssetCache.removeAll()
         portalUsageOrder.removeAll()
-        work?.cancel()
-        if inlinePortalOwner != nil { clearInlinePortal() }
         unloadAfterPrefetch()
     }
 
     private func stopPrefetch() {
-        prefetchingTask?.cancel()
+        // A promoted conversion now belongs to the foreground request.
+        if prefetchingTask != inlinePortalPromotedPrefetch { prefetchingTask?.cancel() }
         prefetchTask?.cancel()
     }
 
@@ -368,7 +408,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private func reconcilePrefetch() {
         guard work == nil, state == nil, inlinePortalWork == nil, inlinePortalCleanup == nil,
-              !inlinePortalDraining, unloadTask == nil, comparisonOwner == nil else { return }
+              !inlinePortalDraining, !inlinePortalUploading, unloadTask == nil, comparisonOwner == nil else { return }
         let window = prefetchWindow
         failedPrefetches.formIntersection(window.map(\.key))
         // Reserve slots in playlist order. Never churn three candidates through two slots.
@@ -476,7 +516,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             ? prefetchingTask : nil
         if promoted != nil {
             prefetchTask?.cancel()
-        } else if cached == nil || prefetchingKey != prefetchWindow.first(where: { $0.key != key })?.key {
+        } else {
             stopPrefetch()
         }
         inlinePortalPromotedPrefetch = promoted
@@ -494,7 +534,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             do {
                 try verifyAccess(to: key.source)
                 touchPortal(key)
-                inlinePortalAsset = cached
+                publishInlinePortal(cached)
             } catch {
                 evictPortal(key)
                 clearInlinePortal()
@@ -525,7 +565,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 if let cached {
                     if previousDismissal != nil {
                         touchPortal(key)
-                        inlinePortalAsset = cached
+                        publishInlinePortal(cached)
                     }
                 } else {
                     let asset = try await preparePortal(item: item, source: key.source, model: model,
@@ -534,7 +574,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                     try verifyAccess(to: key.source)
                     guard inlinePortalToken == token, Self.prefetchEnabled else { throw CancellationError() }
                     rememberPortal(asset, for: key)
-                    inlinePortalAsset = asset
+                    publishInlinePortal(asset)
                 }
                 // Keep the gallery's speculative work paused until the portal is released.
             } catch is CancellationError {
@@ -543,6 +583,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 if inlinePortalToken == token, !Task.isCancelled {
                     evictPortal(key)
                     inlinePortalAsset = nil
+                    ExperimentalSharpDiagnostics.record("portal_error preparation failed code=\((error as NSError).code)")
                     self.error = error.localizedDescription
                 }
             }
@@ -553,6 +594,27 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 error = failure
             }
         }
+    }
+
+    private func publishInlinePortal(_ portal: BakedSharpPortal) {
+        inlinePortalUploading = true
+        inlinePortalAsset = portal
+    }
+
+    // Cache hits and returns from Compare Apple can race an already running prediction.
+    func beginPortalUpload(_ portal: BakedSharpPortal) async throws {
+        guard inlinePortalAsset?.asset.colorAtlas === portal.asset.colorAtlas else { throw CancellationError() }
+        inlinePortalUploading = true
+        stopPrefetch()
+        await prefetchTask?.value
+        try Task.checkCancellation()
+        guard inlinePortalAsset?.asset.colorAtlas === portal.asset.colorAtlas else { throw CancellationError() }
+    }
+
+    func portalReady(_ portal: BakedSharpPortal) {
+        guard inlinePortalAsset?.asset.colorAtlas === portal.asset.colorAtlas else { return }
+        inlinePortalUploading = false
+        reconcilePrefetch()
     }
 
     func closeInlinePortal(owner: UUID) {
@@ -586,6 +648,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         promoted?.cancel()
         inlinePortalWork = nil
         inlinePortalPromotedPrefetch = nil
+        inlinePortalUploading = false
         inlinePortalAsset = nil
         inlinePortalOwner = nil
         inlinePortalPhotoKey = nil
@@ -748,7 +811,12 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let backdrop = await Self.makeBackdrop(from: input.image)
         try Task.checkCancellation()
         let asset = try await SplatSceneRenderer.makePortalLayers(cloud: cloud, device: device, commandQueue: queue)
-        return BakedSharpPortal(asset: asset, backdropImage: backdrop)
+        let portal = BakedSharpPortal(asset: asset, backdropImage: backdrop)
+        ExperimentalSharpDiagnostics.record(
+            "portal_baked w=\(asset.colorAtlas.width) h=\(asset.colorAtlas.height) stride=\(asset.atlasPageStride) " +
+            "mips=\(asset.colorAtlas.mipmapLevelCount) tiles=\(asset.tiles.count) estimatedMiB=\(portal.estimatedBytes / 1_048_576)"
+        )
+        return portal
     }
 
     nonisolated private static let backdropContext = CIContext(options: [.cacheIntermediates: false])
