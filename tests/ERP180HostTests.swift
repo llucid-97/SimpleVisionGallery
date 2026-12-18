@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import simd
+import Synchronization
 
 @inline(__always) func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() { fatalError("FAIL: \(message)") }
@@ -562,21 +563,37 @@ func runPipelineGroup() async throws {
     try FileManager.default.createDirectory(at:outputDirectory,withIntermediateDirectories:true)
     let plyURL=outputDirectory.appendingPathComponent("scene.ply")
     let erp=makeRGBAImage([255,20,40,255,40,200,20,255,20,50,240,255,220,180,30,255],width:2,height:2)
-    var calls=0
-    var focalValues=[Float]()
+    var started: [Int] = []
+    var spooled: [Int] = []
     var cleanupCalls = 0
     let result=try await ERP180Pipeline.generate(erp:erp,inputURL:input,plyURL:plyURL,
           model:ERP180ModelMetadata(modelHash:"synthetic",sharpRevision:"host-test",precision:"float32",focalInputRoute:"explicit-f_px"),
+          cropWillStart: { started.append($0) },
+          cropDidSpool: { index, _, _ in spooled.append(index) },
           inferenceDidFinish: {
               cleanupCalls += 1
-              check(calls == 7, "cleanup runs after all seven inferences")
+              check(started == Array(0..<7), "cleanup follows the last inference")
+              check(!spooled.contains(6), "cleanup precedes the final spool")
               check(!FileManager.default.fileExists(atPath: plyURL.path), "cleanup runs before publishing the PLY")
-          }, inference:{ _, focal in
-              calls += 1; focalValues.append(focal)
-              return [gaussian(0,0,1,0,Float(ERP180LocalGaussian.logit(0.8)),-2)]
+          }, spoolCrop: { _, records, write in try write(records) }, inference: { index, crop, focal in
+              check(focal == 768, "pipeline supplies explicit f=768")
+              return syntheticPrediction(index: index, crop: crop)
           })
     check(cleanupCalls == 1, "pipeline awaits one inference cleanup")
-    check(calls==7 && focalValues.allSatisfy{$0==768},"pipeline invokes seven crops with explicit f=768")
+    check(started == Array(0..<7) && spooled == started, "pipeline starts and spools each crop in order")
+
+    let serial = try await ERP180Pipeline.generate(erp: erp, inputURL: input,
+        plyURL: outputDirectory.appendingPathComponent("serial.ply"),
+        model: ERP180ModelMetadata(focalInputRoute: "explicit-f_px"), pipelined: false,
+        spoolCrop: { _, records, write in try write(records) },
+        inference: { index, crop, _ in syntheticPrediction(index: index, crop: crop) })
+    let serialPLY = try Data(contentsOf: serial.plyURL)
+    let pipelinedPLY = try Data(contentsOf: result.plyURL)
+    let serialCamera = try Data(contentsOf: serial.cameraURL)
+    let pipelinedCamera = try Data(contentsOf: result.cameraURL)
+    check(serialPLY == pipelinedPLY, "pipelined and sequential PLY bytes match")
+    check(serialCamera == pipelinedCamera, "pipelined and sequential camera JSON bytes match")
+    print("PASS exact sequential/pipelined PLY (\(serialPLY.count) bytes) and camera JSON (\(serialCamera.count) bytes)")
     check(FileManager.default.fileExists(atPath:result.plyURL.path) && FileManager.default.fileExists(atPath:result.cameraURL.path) && FileManager.default.fileExists(atPath:result.manifestURL.path),"pipeline emits PLY, camera and manifest")
     let data=try Data(contentsOf:result.plyURL)
     let vertexOffset=data.range(of:Data("end_header\n".utf8))!.upperBound
@@ -595,18 +612,17 @@ func runPipelineGroup() async throws {
     let highPLY = highDirectory.appendingPathComponent("high.ply")
     var highCalls = 0
     var highCleanups = 0
-    var highFocals: [Float] = []
     let high = try await ERP180Pipeline.generate(erp: erp, inputURL: input, plyURL: highPLY,
         model: ERP180ModelMetadata(focalInputRoute: "explicit_f_px"), preset: .highPPD,
+        cropWillStart: { _ in highCalls += 1 },
         inferenceDidFinish: {
             highCleanups += 1
             check(highCalls == 19 && !FileManager.default.fileExists(atPath: highPLY.path), "high PPD unload hook precedes merge output")
-        }, inference: { _, focal in
-            highCalls += 1
-            highFocals.append(focal)
+        }, spoolCrop: { _, records, write in try write(records) }, inference: { _, _, focal in
+            check(near(Double(focal), ERP180RigPreset.highPPD.focalLengthPx, 1e-4), "high PPD inference focal length")
             return [gaussian(0, 0, 1, 0, Float(ERP180LocalGaussian.logit(0.8)), -2)]
         })
-    check(highCleanups == 1 && highCalls == 19 && highFocals.allSatisfy { near(Double($0), ERP180RigPreset.highPPD.focalLengthPx, 1e-4) }, "high PPD executes all 19 crops with its focal length")
+    check(highCleanups == 1 && highCalls == 19, "high PPD executes all 19 crops")
     let highSidecar = try JSONSerialization.jsonObject(with: Data(contentsOf: high.cameraURL)) as! [String: Any]
     check(near(highSidecar["fx"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9) && near(highSidecar["fy"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9), "high PPD camera focal fields")
     check(highSidecar["projection"] as? String == "immersive180" && highSidecar["cx"] as? Double == 768 && highSidecar["cy"] as? Double == 768, "high PPD camera projection and center")
@@ -622,13 +638,140 @@ func runPipelineGroup() async throws {
         _ = try await ERP180Pipeline.generate(erp: erp, inputURL: input, plyURL: cancelledURL,
             model: ERP180ModelMetadata(focalInputRoute: "synthetic"), preset: .highPPD,
             inferenceDidFinish: { cancelledCleanups += 1 },
-            inference: { _, _ in throw CancellationError() })
+            spoolCrop: { (_: Int, records: [ERP180LocalGaussian], write) in try write(records) },
+            inference: { _, _, _ in throw CancellationError() })
         fatalError("cancelled inference returned a scene")
     } catch is CancellationError {
         check(cancelledCleanups == 1 && !FileManager.default.fileExists(atPath: cancelledURL.path),
               "cancelled inference awaits cleanup without publishing")
     }
     print("PASS high_ppd 19-crop streaming pipeline and camera")
+}
+
+func syntheticPrediction(index: Int, crop: CGImage) -> [ERP180LocalGaussian] {
+    let bytes = crop.dataProvider!.data! as Data
+    let color = Float(bytes[bytes.count / 2]) / 255
+    return (0..<8).map { vertex in
+        gaussian(Float(vertex) * 0.001, 0, 1 + Float(index) * 0.01, color,
+                 Float(ERP180LocalGaussian.logit(0.8)), -2)
+    }
+}
+
+private final class StageProbe: Sendable {
+    enum Stage: CaseIterable { case prep, predict, spool }
+
+    struct State: Sendable {
+        var active: [Stage: Set<Int>] = [:]
+        var peaks: [Stage: Int] = [:]
+        var tripleOverlap = Set<Int>()
+    }
+
+    let state = Mutex(State())
+
+    func measure<T>(_ stage: Stage, crop: Int, operation: () async throws -> T) async rethrows -> T {
+        state.withLock { state in
+            state.active[stage, default: []].insert(crop)
+            state.peaks[stage] = max(state.peaks[stage, default: 0], state.active[stage, default: []].count)
+            for predicting in state.active[.predict, default: []] {
+                if state.active[.prep, default: []].contains(predicting + 1),
+                   state.active[.spool, default: []].contains(predicting - 1) {
+                    state.tripleOverlap.insert(predicting)
+                }
+            }
+        }
+        defer { state.withLock { _ = $0.active[stage]?.remove(crop) } }
+        return try await operation()
+    }
+}
+
+func runPipelineSchedulingChecks() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("erp180-scheduling-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data().write(to: root.appendingPathComponent(".delete"))
+    let image = makeRGBAImage([17, 88, 203, 255], width: 1, height: 1)
+    let src = root.appendingPathComponent("synthetic.png")
+    let model = ERP180ModelMetadata(focalInputRoute: "host-test")
+    let clock = ContinuousClock()
+
+    func timedRun(pipelined: Bool) async throws -> Duration {
+        let probe = StageProbe()
+        let start = clock.now
+        _ = try await ERP180Pipeline.generate(erp: image, inputURL: src,
+            plyURL: root.appendingPathComponent("timed-\(pipelined).ply"),
+            model: model, pipelined: pipelined,
+            prepare: { _, view in
+                try await probe.measure(.prep, crop: view.index) {
+                    try await Task.sleep(for: .milliseconds(80))
+                    return .init(image: image, validPixels: 1)
+                }
+            }, spoolCrop: { index, records, write in
+                try await probe.measure(.spool, crop: index) {
+                    try await Task.sleep(for: .milliseconds(80))
+                    return try write(records)
+                }
+            }, inference: { index, crop, _ in
+                try await probe.measure(.predict, crop: index) {
+                    try await Task.sleep(for: .milliseconds(120))
+                    return syntheticPrediction(index: index, crop: crop)
+                }
+            })
+        probe.state.withLock { state in
+            check(StageProbe.Stage.allCases.allSatisfy { state.peaks[$0] == 1 }, "each stage peaks at one item")
+            check(state.active.values.allSatisfy(\.isEmpty), "stage tasks have exited")
+            check(state.tripleOverlap.isEmpty != pipelined, "prep(k+1), predict(k) and spool(k-1) overlap only in pipeline")
+        }
+        return start.duration(to: clock.now)
+    }
+
+    let sequential = try await timedRun(pipelined: false)
+    let pipelined = try await timedRun(pipelined: true)
+    check(pipelined < sequential, "overlap reduces wall time (\(pipelined) vs \(sequential))")
+    print("PASS three-stage overlap over seven crops, peaks 1/1/1, pipelined \(pipelined), sequential \(sequential)")
+
+    let probe = StageProbe()
+    let cancelled = root.appendingPathComponent("cancelled")
+    let cleanupCalls = Mutex(0)
+    let work = Task {
+        try await ERP180Pipeline.generate(erp: image, inputURL: src,
+            plyURL: cancelled.appendingPathComponent("scene.ply"), model: model,
+            inferenceDidFinish: { cleanupCalls.withLock { $0 += 1 } },
+            prepare: { _, view in
+                try await probe.measure(.prep, crop: view.index) {
+                    if view.index >= 3 { try await Task.sleep(for: .seconds(30)) }
+                    return .init(image: image, validPixels: 1)
+                }
+            }, spoolCrop: { index, records, write in
+                try await probe.measure(.spool, crop: index) {
+                    if index >= 1 { try await Task.sleep(for: .seconds(30)) }
+                    return try write(records)
+                }
+            }, inference: { index, crop, _ in
+                try await probe.measure(.predict, crop: index) {
+                    if index >= 2 { try await Task.sleep(for: .seconds(30)) }
+                    return syntheticPrediction(index: index, crop: crop)
+                }
+            })
+    }
+    // Wait for crop 0 to reach disk and all three stages to be active around
+    // prediction 2. The long sleeps keep that state stable until cancellation.
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while clock.now < deadline, !probe.state.withLock({ $0.tripleOverlap.contains(2) }) {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let reachedOverlap = probe.state.withLock { $0.tripleOverlap.contains(2) }
+    work.cancel()
+    do {
+        _ = try await work.value
+        fatalError("cancelled pipeline returned a scene")
+    } catch is CancellationError {
+        check(reachedOverlap, "cancelled with prep(3), predict(2), spool(1) active")
+        check(probe.state.withLock { $0.active.values.allSatisfy(\.isEmpty) }, "awaited every stage before throwing")
+        check(cleanupCalls.withLock { $0 == 1 }, "cancelled pipeline awaited model cleanup once")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: cancelled.path)
+        check(leftovers.isEmpty, "cancelled pipeline removed every staging and spool file")
+    }
+    print("PASS mid-pipeline cancellation drains all stages and removes spool files")
 }
 
 @main struct ERP180HostTests {
@@ -639,6 +782,7 @@ func runPipelineGroup() async throws {
         try runMergeGroups()
         try runResamplerGroup()
         try await runPipelineGroup()
+        try await runPipelineSchedulingChecks()
         print("PASS ERP180 host invariants")
     }
 }

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import simd
+import Synchronization
 
 /// Metadata supplied by the caller; the pipeline never invents model provenance.
 struct ERP180ModelMetadata: Sendable {
@@ -42,14 +43,33 @@ enum ERP180PipelineError: Error, LocalizedError {
 }
 
 nonisolated enum ERP180Pipeline {
-    /// Inference receives the crop plus explicit focal length in pixels.
-    /// The closure must return canonical local metric Gaussians in the PLY field
-    /// convention; it must not return raw decoder tensors or unproject twice.
-    typealias Inference = (CGImage, Float) async throws -> [ERP180LocalGaussian]
+    struct PreparedCrop: Sendable {
+        let image: CGImage
+        let validPixels: Int
+    }
 
-    /// Runs serial model calls, spools each crop immediately, solves scale,
-    /// and streams the merged output to a staged PLY before publishing the files.
-    static func generate(
+    typealias WriteCrop = ([ERP180LocalGaussian]) throws -> Int
+
+    private enum CropEvent<Cloud: Sendable>: Sendable {
+        case prepared(index: Int, crop: PreparedCrop, started: Double, seconds: Double)
+        case predicted(index: Int, cloud: Cloud, started: Double, seconds: Double)
+        case spooled(index: Int, count: Int, elapsedMs: Double)
+    }
+
+    static func prepareCrop(_ prepared: ERP180PreparedImage, view: ERP180RigView) throws -> PreparedCrop {
+        try autoreleasepool {
+            let crop = try ERP180CropResampler.resample(prepared: prepared, view: view, includeValidityMask: true)
+            let validPixels = crop.validityMask?.reduce(into: 0) { count, valid in
+                if valid != 0 { count += 1 }
+            } ?? 0
+            return PreparedCrop(image: crop.image, validPixels: validPixels)
+        }
+    }
+
+    /// Overlap single-crop CPU prep and spooling with serial inference. The
+    /// spool stage encodes canonical local metric Gaussians and calls its writer once.
+    /// The spool callback reports elapsed time from prep start through the write.
+    static func generate<Cloud: Sendable>(
         erp: consuming CGImage,
         inputURL: URL,
         plyURL: URL,
@@ -57,11 +77,21 @@ nonisolated enum ERP180Pipeline {
         preset: ERP180RigPreset = .standard,
         mode: ERP180OwnershipMode = .feathered,
         maxSplats: Int? = nil,
+        pipelined: Bool = true,
         cropWillStart: (_ cropIndex: Int) -> Void = { _ in },
         cropDidSpool: (_ cropIndex: Int, _ cropCount: Int, _ cropMs: Double) -> Void = { _, _, _ in },
         inferenceDidFinish: () async -> Void = {},
-        inference: Inference
+        prepare: @escaping @Sendable (ERP180PreparedImage, ERP180RigView) async throws -> PreparedCrop = {
+            try prepareCrop($0, view: $1)
+        },
+        spoolCrop: @escaping @Sendable (Int, Cloud, WriteCrop) async throws -> Int,
+        inference: @escaping @Sendable (Int, CGImage, Float) async throws -> Cloud
     ) async throws -> ERP180PipelineResult {
+        var inferenceFinished = false
+        defer {
+            if !inferenceFinished { await inferenceDidFinish() }
+        }
+        try Task.checkCancellation()
         let fileManager = FileManager.default
         let outputDirectory = plyURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
@@ -96,42 +126,96 @@ nonisolated enum ERP180Pipeline {
         // Transfer ownership so only the flat RGB buffer remains during inference.
         let prepared = try ERP180PreparedImage.prepare(consume erp)
         let prepareSeconds = ProcessInfo.processInfo.systemUptime - prepareStart
-        let spool = try ERP180GaussianSpool(in: stagingDirectory, preset: preset)
+        let spool = Mutex(try ERP180GaussianSpool(in: stagingDirectory, preset: preset))
+        let views = preset.views
+        let focalLength = Float(preset.focalLengthPx)
         var resampleSeconds = 0.0
-        var inferenceSeconds = Array(repeating: 0.0, count: preset.viewCount)
-        var inputCounts = Array(repeating: 0, count: preset.viewCount)
-        var validCropPixels = Array(repeating: 0, count: preset.viewCount)
+        var inferenceSeconds = Array(repeating: 0.0, count: views.count)
+        var inputCounts = Array(repeating: 0, count: views.count)
+        var validCropPixels = Array(repeating: 0, count: views.count)
 
-        do {
-            defer { await inferenceDidFinish() }
-            for view in preset.views {
-                cropWillStart(view.index)
-                try Task.checkCancellation()
-                let resampleStart = ProcessInfo.processInfo.systemUptime
-                do {
-                    let crop = try ERP180CropResampler.resample(prepared: prepared, view: view, includeValidityMask: true)
-                    resampleSeconds += ProcessInfo.processInfo.systemUptime - resampleStart
-                    validCropPixels[view.index] = crop.validityMask?.reduce(into: 0) { count, valid in
-                        if valid != 0 { count += 1 }
-                    } ?? 0
+        try await withThrowingTaskGroup(of: CropEvent<Cloud>.self) { group in
+            var preparedCrop: (index: Int, image: CGImage, started: Double)?
+            var predictedCrop: (index: Int, cloud: Cloud, started: Double)?
+            var predicting = false
+            var spooling = false
 
-                    let inferenceStart = ProcessInfo.processInfo.systemUptime
-                    let local = try await inference(crop.image, Float(preset.focalLengthPx))
-                    inferenceSeconds[view.index] = ProcessInfo.processInfo.systemUptime - inferenceStart
-                    inputCounts[view.index] = local.count
+            func startPrep(_ index: Int) {
+                guard index < views.count else { return }
+                let view = views[index]
+                group.addTask {
                     try Task.checkCancellation()
-                    try spool.append(cropID: view.index, records: local)
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let crop = try await prepare(prepared, view)
+                    try Task.checkCancellation()
+                    return .prepared(index: index, crop: crop, started: start,
+                                     seconds: ProcessInfo.processInfo.systemUptime - start)
                 }
-                cropDidSpool(view.index, preset.viewCount,
-                             (ProcessInfo.processInfo.systemUptime - resampleStart) * 1_000)
+            }
+
+            startPrep(0)
+            // A cloud waiting for the spool still occupies the inference slot.
+            // Consume each result before refilling its slot.
+            while let event = try await group.next() {
+                try Task.checkCancellation()
+                switch event {
+                case let .prepared(index, crop, started, seconds):
+                    resampleSeconds += seconds
+                    validCropPixels[index] = crop.validPixels
+                    preparedCrop = (index, crop.image, started)
+                case let .predicted(index, cloud, started, seconds):
+                    predicting = false
+                    inferenceSeconds[index] = seconds
+                    if index + 1 == views.count {
+                        inferenceFinished = true
+                        await inferenceDidFinish()
+                        try Task.checkCancellation()
+                    }
+                    predictedCrop = (index, cloud, started)
+                case let .spooled(index, count, elapsedMs):
+                    spooling = false
+                    inputCounts[index] = count
+                    cropDidSpool(index, views.count, elapsedMs)
+                    if !pipelined { startPrep(index + 1) }
+                }
+
+                if !spooling, let job = predictedCrop {
+                    predictedCrop = nil
+                    spooling = true
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let count = try await spoolCrop(job.index, job.cloud) { records in
+                            try Task.checkCancellation()
+                            try spool.withLock { try $0.append(cropID: job.index, records: records) }
+                            return records.count
+                        }
+                        return .spooled(index: job.index, count: count,
+                                        elapsedMs: (ProcessInfo.processInfo.systemUptime - job.started) * 1_000)
+                    }
+                }
+
+                if !predicting, predictedCrop == nil, let job = preparedCrop {
+                    preparedCrop = nil
+                    predicting = true
+                    cropWillStart(job.index)
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let start = ProcessInfo.processInfo.systemUptime
+                        let cloud = try await inference(job.index, job.image, focalLength)
+                        return .predicted(index: job.index, cloud: cloud, started: job.started,
+                                          seconds: ProcessInfo.processInfo.systemUptime - start)
+                    }
+                    if pipelined { startPrep(job.index + 1) }
+                }
             }
         }
 
         try Task.checkCancellation()
         let mergeStart = ProcessInfo.processInfo.systemUptime
         let inputName = relativeSourcePath(inputURL, relativeTo: outputDirectory)
-        let diagnostics = try spool.finish(toPLYURL: stagedPLY, sourceImage: inputName,
-                                           mode: mode, maxSplats: maxSplats)
+        let diagnostics = try spool.withLock {
+            try $0.finish(toPLYURL: stagedPLY, sourceImage: inputName, mode: mode, maxSplats: maxSplats)
+        }
         let mergeSeconds = ProcessInfo.processInfo.systemUptime - mergeStart
         guard diagnostics.retainedCounts.reduce(0, +) > 0 else {
             throw ERP180MergeError.noValidOutput

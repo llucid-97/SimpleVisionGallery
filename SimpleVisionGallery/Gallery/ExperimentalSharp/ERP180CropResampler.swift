@@ -18,7 +18,7 @@ enum ERP180ResamplingError: Error, LocalizedError {
 }
 
 /// An ERP converted once to top-down, contiguous, composited sRGB RGB8 pixels.
-nonisolated struct ERP180PreparedImage {
+nonisolated struct ERP180PreparedImage: Sendable {
     let width: Int
     let height: Int
     let rgb8: [UInt8]
@@ -111,11 +111,11 @@ nonisolated enum ERP180CropResampler {
             var mask = includeValidityMask ? [UInt8](repeating: 0, count: cropPixelCount) : nil
             let rotation = view.rotation
 
-            prepared.rgb8.withUnsafeBufferPointer { source in
-                output.withUnsafeMutableBufferPointer { destination in
+            try prepared.rgb8.withUnsafeBufferPointer { source in
+                try output.withUnsafeMutableBufferPointer { destination in
                     if includeValidityMask {
-                        mask!.withUnsafeMutableBufferPointer { maskBuffer in
-                            renderRows(
+                        try mask!.withUnsafeMutableBufferPointer { maskBuffer in
+                            try renderRows(
                                 size: size,
                                 sourceWidth: sourceWidth,
                                 sourceHeight: sourceHeight,
@@ -126,7 +126,7 @@ nonisolated enum ERP180CropResampler {
                             )
                         }
                     } else {
-                        renderRows(
+                        try renderRows(
                             size: size,
                             sourceWidth: sourceWidth,
                             sourceHeight: sourceHeight,
@@ -139,6 +139,7 @@ nonisolated enum ERP180CropResampler {
                 }
             }
 
+            try Task.checkCancellation()
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
             let provider = CGDataProvider(data: Data(output) as CFData)
             guard let provider,
@@ -170,13 +171,13 @@ nonisolated enum ERP180CropResampler {
         source: UnsafeBufferPointer<UInt8>,
         destination: UnsafeMutableBufferPointer<UInt8>,
         mask: UnsafeMutableBufferPointer<UInt8>?
-    ) {
+    ) throws {
         // concurrentPerform returns before the borrowed buffers expire. Each
         // worker writes a disjoint output row and only reads the source.
         nonisolated(unsafe) let source = source
         nonisolated(unsafe) let destination = destination
         nonisolated(unsafe) let mask = mask
-        DispatchQueue.concurrentPerform(iterations: size) { row in
+        let renderRow: @Sendable (Int) -> Void = { row in
             let v = Double(row)
             for column in 0..<size {
                 let a = ((Double(column) + 0.5) - ERP180Spec.principalPoint) / focalLengthPx
@@ -220,6 +221,14 @@ nonisolated enum ERP180CropResampler {
                     destination[outputOffset + channel] = UInt8(min(255, max(0, floor(value + 0.5))))
                 }
                 mask?[outputPixel] = 1
+            }
+        }
+        // GCD workers do not inherit Swift task cancellation. Check between batches.
+        let rowsPerBatch = 128
+        for firstRow in stride(from: 0, to: size, by: rowsPerBatch) {
+            try Task.checkCancellation()
+            DispatchQueue.concurrentPerform(iterations: min(rowsPerBatch, size - firstRow)) { offset in
+                renderRow(firstRow + offset)
             }
         }
     }

@@ -43,7 +43,7 @@ nonisolated public enum ERP180RigPreset: String, Sendable, CaseIterable, Hashabl
     var viewCount: Int { views.count }
 }
 
-nonisolated struct ERP180RigView {
+nonisolated struct ERP180RigView: Sendable {
     let preset: ERP180RigPreset
     let index: Int
     let yawRadians: Double
