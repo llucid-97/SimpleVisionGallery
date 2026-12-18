@@ -80,9 +80,6 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         .appending(path: "gallery-experimental-sharp", directoryHint: .isDirectory)
     private static let cacheByteLimit = 384 * 1024 * 1024
     private static let cacheEntryLimit = 4
-    private static let portalMaxSplats = 600_000
-    nonisolated private static let erpMaxSplats = 1_200_000
-    private static let maxImageEdge = 4096
 
     private let converter = SharpImageConverter()
     private var cache: [CacheKey: CachedScene] = [:]
@@ -287,14 +284,14 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         status = "Reading photo…"
         switch key.mode {
         case .portal:
-            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item), maxEdge: Self.maxImageEdge)
+            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
             try Task.checkCancellation()
             pendingScene = .cloud(try await converter.convertToCloud(
                 cgImage: input.image, focalLengthPx: input.focalLengthPx, sourceImage: "photo",
                 modelURL: model, keepModelLoaded: false, progress: progress
             ))
         case .immersive:
-            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item), maxEdge: Self.maxImageEdge)
+            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete])
@@ -407,10 +404,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         switch scene {
         case .cloud(let cloud):
             session = SplatVisionRenderer.start(layer, cloud: cloud, viewingModeOverride: .portal,
-                controls: controls, maxSplats: Self.portalMaxSplats, onError: onError, onStopped: onStopped)
+                controls: controls, maxSplats: nil, onError: onError, onStopped: onStopped)
         case .erp(let url):
             session = SplatVisionRenderer.start(layer, sceneURL: url, viewingModeOverride: .immersive,
-                controls: controls, maxSplats: Self.erpMaxSplats, onError: onError, onStopped: onStopped)
+                controls: controls, maxSplats: nil, onError: onError, onStopped: onStopped)
         }
     }
 
@@ -469,17 +466,32 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     @concurrent
-    nonisolated private static func decode(data: Data, maxEdge: Int) async throws -> (image: CGImage, focalLengthPx: Float) {
+    nonisolated private static func decode(data: Data) async throws -> (image: CGImage, focalLengthPx: Float) {
         try autoreleasepool {
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxEdge
-                  ] as CFDictionary) else { throw GenerationError.invalidImage }
-
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                throw GenerationError.invalidImage
+            }
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let fullEdge = max(pixelWidth, pixelHeight)
+
+            let image: CGImage
+            if fullEdge > 0, let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: fullEdge
+            ] as CFDictionary) {
+                image = oriented
+            } else if let direct = CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary) {
+                image = direct
+            } else {
+                throw GenerationError.invalidImage
+            }
+
             let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
             let focal35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
             let focal = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
@@ -502,7 +514,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let result = try await ERP180Pipeline.generate(
             erp: image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
             model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
-            maxSplats: erpMaxSplats, inferenceDidFinish: {
+            maxSplats: nil, inferenceDidFinish: {
                 await converter.unloadModel()
                 progress("Merging 180° scene…")
             }

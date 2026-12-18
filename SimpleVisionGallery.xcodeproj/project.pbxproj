@@ -701,7 +701,7 @@
 			repositoryURL = "https://github.com/llucid-97/SharpSceneViewer.git";
 			requirement = {
 				kind = revision;
-				revision = 6ad436c3d5ae258694ca5760dfb41b2a74194e84;
+				revision = d1c0d9e49b41ae85a865ab24fa93abd33ec004c7;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
