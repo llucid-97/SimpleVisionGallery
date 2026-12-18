@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		00891FDFF2EA9C905374CCD7 /* SharpPortalRealityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */; };
 		0749F352CC7FC1C28FCA9416 /* GalleryViewerWindows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0614148535E81D8E23B48FDB /* GalleryViewerWindows.swift */; };
 		08AFE6534E2BA74872B30FFE /* GalleryShareExtensionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CB6942E601C58496F167B04 /* GalleryShareExtensionViewController.swift */; };
 		0B1543465E4976AB14C0ED10 /* ERP180Spec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */; };
@@ -120,6 +121,7 @@
 		682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180Spec.swift; sourceTree = "<group>"; };
 		6B781F544AB9EDF7164A7619 /* GalleryThumbnailDelivery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryThumbnailDelivery.swift; sourceTree = "<group>"; };
 		6C1D395DA5886CA943473854 /* GalleryViewerMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerMedia.swift; sourceTree = "<group>"; };
+		739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpPortalRealityView.swift; sourceTree = "<group>"; };
 		73F3275C94BF86DDA0E3C502 /* GalleryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryManager.swift; sourceTree = "<group>"; };
 		84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExperimentalSharpCoordinator.swift; sourceTree = "<group>"; };
 		8B060BF74FAB224A9E915D1E /* GalleryViewerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerStore.swift; sourceTree = "<group>"; };
@@ -203,6 +205,7 @@
 				BAFDAD472431DA0C9DBFD556 /* ERP180Pipeline.swift */,
 				682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */,
 				84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */,
+				739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */,
 			);
 			path = ExperimentalSharp;
 			sourceTree = "<group>";
@@ -416,6 +419,7 @@
 				0749F352CC7FC1C28FCA9416 /* GalleryViewerWindows.swift in Sources */,
 				AD5FD2BE568C9485A26F15AB /* GalleryVirtualLibraryIndex.swift in Sources */,
 				90D1A8F7A3915EC497574229 /* GalleryVisibilityPreferences.swift in Sources */,
+				00891FDFF2EA9C905374CCD7 /* SharpPortalRealityView.swift in Sources */,
 				B57B21B5CA7E89791D244544 /* SimpleVisionGalleryApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -701,7 +705,7 @@
 			repositoryURL = "https://github.com/llucid-97/SharpSceneViewer.git";
 			requirement = {
 				kind = revision;
-				revision = d1c0d9e49b41ae85a865ab24fa93abd33ec004c7;
+				revision = fa429a011b95f363f567af727f672196702c6438;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
