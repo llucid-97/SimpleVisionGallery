@@ -281,7 +281,7 @@ struct SharpPortalRealityView: View {
             uint2 cellMax = min(cellMin + uint2(16),
                                 uint2(source.get_width() - 1, source.get_height() - 1));
             half3 edgeColor = half3(0.0);
-            half bestAlpha = half(0.0);
+            half bestAlpha = half(0.000001);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;

@@ -113,6 +113,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var inlinePortalSource: Source?
     private var inlinePortalToken: UUID?
     private var inlinePortalWork: Task<Void, Never>?
+    private var inlinePortalPromotedPrefetch: Task<SharpGaussianCloud, Error>?
     private var inlinePortalDraining = false
     private var inlinePortalCleanup: Task<Void, Never>?
     private var inlinePortalCleanupToken: UUID?
@@ -385,6 +386,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let promoted = cloudCache[key] == nil && prefetchingKey == key && prefetchingTask?.isCancelled == false
             ? prefetchingTask : nil
         if promoted == nil { stopPrefetch() } else { prefetchTask?.cancel() }
+        inlinePortalPromotedPrefetch = promoted
         inlinePortalOwner = owner
         inlinePortalPhotoKey = item.cacheKey
         inlinePortalSource = key.source
@@ -398,6 +400,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             defer {
                 if inlinePortalToken == token {
                     inlinePortalWork = nil
+                    inlinePortalPromotedPrefetch = nil
                     status = nil
                     if error == nil { statusOwner = nil }
                     reconcilePrefetch()
@@ -466,10 +469,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private func clearInlinePortal() {
         let media = inlinePortalMedia
         let work = inlinePortalWork
+        let promoted = inlinePortalPromotedPrefetch
         let previousCleanup = inlinePortalCleanup
         inlinePortalToken = nil
         work?.cancel()
+        promoted?.cancel()
         inlinePortalWork = nil
+        inlinePortalPromotedPrefetch = nil
         inlinePortalAsset = nil
         inlinePortalOwner = nil
         inlinePortalPhotoKey = nil
@@ -486,6 +492,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let cleanup = Task { @MainActor in
             await previousCleanup?.value
             await work?.value
+            _ = try? await promoted?.value
             media?.clearSharpComparison()
             await media?.waitForSharpComparison()
             media?.endSharpMemoryAdmission()
@@ -707,8 +714,11 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     func cancelAndWait(owner: UUID) async {
         let activeWork = (statusOwner == owner || request?.owner == owner) ? work : nil
+        closeInlinePortal(owner: owner)
+        let pendingInlineCleanup = inlinePortalCleanup
         cancel(owner: owner)
         await activeWork?.value
+        await pendingInlineCleanup?.value
         if request?.owner == owner { await beginDismissal()?.value }
     }
 
