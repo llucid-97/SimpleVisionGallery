@@ -203,14 +203,24 @@ nonisolated public enum ERP180GaussianMerger {
 
     /// Returns optional radial log-depths, where nil is explicitly missing.
     public static func evidenceMap(for records: [ERP180LocalGaussian], crop: Int, preset: ERP180RigPreset = .standard) -> [Double?] {
+        evidenceMap(for: records, crop: crop, preset: preset, checkCancellation: {})
+    }
+
+    fileprivate static func evidenceMap(
+        for records: [ERP180LocalGaussian], crop: Int, preset: ERP180RigPreset,
+        checkCancellation: () throws -> Void
+    ) rethrows -> [Double?] {
         var bins = Array(repeating: [(Double,Double)](), count: binCount)
-        for g in records where validate(g,crop:crop, preset: preset) && g.alpha >= ERP180Spec.evidenceMinAlpha {
+        for (index, g) in records.enumerated() {
+            if index.isMultiple(of: 4096) { try checkCancellation() }
+            guard validate(g, crop: crop, preset: preset), g.alpha >= ERP180Spec.evidenceMinAlpha else { continue }
             let r = simd_length(g.mean)
             guard ERP180Spec.evidenceRadiusRange.contains(r) else { continue }
             let d = simd_normalize(preset.views[crop].rotation * g.mean)
             bins[directionBin(d)].append((log(r),g.alpha))
         }
-        return bins.map { samples in
+        return try bins.enumerated().map { index, samples in
+            if index.isMultiple(of: 128) { try checkCancellation() }
             guard samples.count >= ERP180Spec.minSamplesPerBin else { return nil }
             let tuples = samples.map { (value:$0.0,weight:$0.1) }
             let sum = tuples.reduce(0.0) { $0 + $1.weight }
@@ -466,7 +476,9 @@ nonisolated public final class ERP180GaussianSpool {
             guard !finished, (0..<preset.viewCount).contains(cropID), !appended[cropID] else { throw ERP180MergeError.wrongCropCount }
             appended[cropID]=true
             counts[cropID] = records.count
-            maps[cropID] = ERP180GaussianMerger.evidenceMap(for: records, crop: cropID, preset: preset)
+            maps[cropID] = try ERP180GaussianMerger.evidenceMap(for: records, crop: cropID, preset: preset) {
+                try Task.checkCancellation()
+            }
             let handle = try FileHandle(forWritingTo: files[cropID])
             defer { try? handle.close() }
             for start in stride(from:0,to:records.count,by:4096) {

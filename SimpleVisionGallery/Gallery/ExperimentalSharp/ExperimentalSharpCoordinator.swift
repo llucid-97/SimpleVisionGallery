@@ -1362,27 +1362,28 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                                               progress: @escaping @Sendable (String) -> Void) async throws -> (URL, Int) {
         try Task.checkCancellation()
         let ply = directory.appendingPathComponent("scene.ply")
-        var crop = 0
         let result = try await ERP180Pipeline.generate(
             erp: consume image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
             model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
             preset: preset, maxSplats: nil,
-            cropWillStart: { index in cropIndex.withLock { $0 = index } },
+            cropWillStart: { index in
+                cropIndex.withLock { $0 = index }
+                progress("Generating crop \(index + 1) of \(preset.viewCount)…")
+            },
             cropDidSpool: { index, count, ms in
                 ExperimentalSharpDiagnostics.recordERPCrop(cropIndex: index, cropCount: count, cropMs: ms)
-                if index + 1 == count { cropIndex.withLock { $0 = -2 } }
+                if index + 1 == count {
+                    cropIndex.withLock { $0 = -2 }
+                    progress("Merging 180° scene…")
+                }
             },
-            inferenceDidFinish: {
-                await converter.unloadModel()
-                progress("Merging 180° scene…")
+            inferenceDidFinish: { await converter.unloadModel() },
+            spoolCrop: { _, cloud, write in
+                try autoreleasepool { try write(localGaussians(from: cloud)) }
             }
-        ) { image, focalLength in
-            crop += 1
-            progress("Generating crop \(crop) of \(preset.viewCount)…")
-            let cloud = try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
+        ) { _, image, focalLength in
+            try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
                 sourceImage: "photo", modelURL: model, keepModelLoaded: true)
-            try Task.checkCancellation()
-            return try autoreleasepool { try localGaussians(from: cloud) }
         }
         try FileManager.default.removeItem(at: result.manifestURL)
         return (result.plyURL, result.diagnostics.retainedCounts.reduce(0, +))
