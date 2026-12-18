@@ -153,7 +153,7 @@ actor GalleryFilesystemAlbumService {
         return try write(url, filename: url.lastPathComponent, to: GalleryFilesystemAlbum.preCookedID)
     }
 
-    func delete(_ record: GalleryFilesystemMediaRecord) throws {
+    func delete(_ record: GalleryFilesystemMediaRecord, expectedResourceID: (any NSCopying & NSSecureCoding & NSObjectProtocol)? = nil) throws {
         let album = try album(record.albumID)
         guard album.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
         let root = try resolveRoot(album)
@@ -170,7 +170,7 @@ actor GalleryFilesystemAlbumService {
         guard target.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") else {
             throw GalleryFilesystemError.accessDenied
         }
-        try verifyUnchanged(record, at: target)
+        try verifyUnchanged(record, at: target, expectedResourceID: expectedResourceID)
         if sandboxRoot != nil {
             try FileManager.default.removeItem(at: target)
             return
@@ -189,8 +189,9 @@ actor GalleryFilesystemAlbumService {
         let sourceLease = try record.lease()
         defer { withExtendedLifetime(sourceLease) {} }
         try verifyUnchanged(record, at: sourceLease.url)
+        let resourceID = try sourceLease.url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
         let target = try write(sourceLease.url, filename: record.filename, to: id, sourceLeaseHeld: true)
-        if move { try delete(record) }
+        if move { try delete(record, expectedResourceID: resourceID) }
         return target
     }
 
@@ -293,12 +294,19 @@ actor GalleryFilesystemAlbumService {
         return base.appendingPathComponent("FilesystemAlbums.json")
     }
 
-    private func verifyUnchanged(_ record: GalleryFilesystemMediaRecord, at url: URL) throws {
-        let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+    private func verifyUnchanged(_ record: GalleryFilesystemMediaRecord, at url: URL,
+                                 expectedResourceID: (any NSCopying & NSSecureCoding & NSObjectProtocol)? = nil) throws {
+        let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey])
         guard values.isSymbolicLink != true, Int64(values.fileSize ?? -1) == record.fileSize,
               let changed = values.contentModificationDate,
               abs(changed.timeIntervalSince(record.modificationDate)) < 0.01 else {
             throw GalleryFilesystemError.unavailableAlbum
+        }
+        if let expectedResourceID {
+            guard let actualResourceID = values.fileResourceIdentifier,
+                  expectedResourceID.isEqual(actualResourceID) else {
+                throw GalleryFilesystemError.unavailableAlbum
+            }
         }
     }
 

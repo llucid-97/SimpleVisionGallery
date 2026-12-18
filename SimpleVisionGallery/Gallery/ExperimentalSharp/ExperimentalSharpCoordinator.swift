@@ -251,6 +251,11 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let directory: URL
         let dismiss: DismissImmersiveSpaceAction
         let media: GalleryViewerMedia
+        let isArchive: Bool
+    }
+
+    private var isArchiveRequest: Bool {
+        (pendingRequest ?? request)?.isArchive == true
     }
 
     private static let cacheDirectory = FileManager.default.temporaryDirectory
@@ -495,7 +500,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func resetPrefetch() {
-        cancelWork(.disabled)
+        if !isArchiveRequest { cancelWork(.disabled) }
         if inlinePortalOwner != nil { clearInlinePortal() }
         discardLookahead()
     }
@@ -967,7 +972,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let token = UUID()
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
         let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
-                           directory: directory, dismiss: dismiss, media: media)
+                           directory: directory, dismiss: dismiss, media: media, isArchive: archive != nil)
         evictPortalLookahead()
         let drain = unloadAfterPrefetch()
         let previousDismissal = beginDismissal()
@@ -1252,6 +1257,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     func cancel(owner: UUID, reason: CancelReason) {
+        if reason == .disabled, (pendingRequest ?? request)?.owner == owner, isArchiveRequest {
+            return
+        }
         if statusOwner == owner {
             statusOwner = nil
             status = nil
@@ -1265,6 +1273,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     func cancelAndWait(owner: UUID, reason: CancelReason) async {
         // The load task can run before SwiftUI delivers the settings change.
         if !Self.prefetchEnabled { disableSharp() }
+        if reason == .disabled, (pendingRequest ?? request)?.owner == owner, isArchiveRequest {
+            return
+        }
         let activeWork = (statusOwner == owner || request?.owner == owner || pendingRequest?.owner == owner) ? work : nil
         closeInlinePortal(owner: owner)
         let pendingInlineCleanup = inlinePortalCleanup

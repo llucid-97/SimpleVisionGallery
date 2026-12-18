@@ -102,7 +102,7 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | --- | --- |
 | Link folder → reopen → lose access → relink → remove album | Keep the album ID and date added. Skip hidden files, packages and symlinks. Unlinking leaves files intact. Run `python3 tests/check_filesystem_albums.py`. |
 | Copy or move a file → collision or failed write | Keep both names on collision. Keep the source on failure. Only retire an unchanged source after the destination commits. The host check covers folder operations and destination policy. Verify real Photos and Vault writes separately. |
-| Import or open a .sharpscene → browse → move | Save the import in Pre-Cooked Scenes. Show a preview placeholder until archive playback is available. Only offer filesystem destinations for the scene. Check Files and AirDrop on a headset. |
+| Import or open a .sharpscene → browse → move | Save the import in Pre-Cooked Scenes. Render embedded thumbnails and play `.portal2d`/`.hemisphere180` archives directly via `SharpSceneArchive` without Core ML or the Experimental SHARP toggle. Only offer filesystem destinations for the scene. Check Files and AirDrop on a headset. |
 | Folder photo or video → swipe → return to foreground | Keep folder access active during reads and playback. Refresh the index on return. Check Apple Spatial Scenes, SHARP and video playback with a linked folder on a headset. |
 | Cold open → load → ready → prepare ahead/behind | Current completes; ordered next/previous demand starts and stays within bounds. |
 | Ready → Next/Previous, wrap, shuffle or sort | Correct item, warm reuse, no stale completion replacing the current surface. |

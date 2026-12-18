@@ -595,7 +595,7 @@ private struct GalleryViewerPane: View {
             sharp.unregisterViewer(owner: session.id)
             clearSharpComparison()
             sharp.closeInlinePortal(owner: session.id)
-            if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id, reason: .disappeared) }
+            sharp.cancel(owner: session.id, reason: .disappeared)
             loadedKey = nil
             media.cancel()
             if moveTarget?.sessionID == session.id { moveTarget = nil }
@@ -1062,7 +1062,7 @@ private struct GalleryViewerPane: View {
                     .hoverEffect(.highlight)
                     .accessibilityIdentifier("gallery-sharp-inline-close")
             }
-        } else if experimentalSharpViewerEnabled, let token = sharp.presentationToken,
+        } else if let token = sharp.presentationToken,
            let placement = sharp.controls(owner: session.id, photoKey: session.currentItem?.cacheKey) {
             Divider()
             GallerySharpControlBar(
