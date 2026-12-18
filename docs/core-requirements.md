@@ -61,6 +61,22 @@ The incoming Share extension accepts supported photo and video representations a
 
 `python3 tests/check_sharing_vault.py` protects the encrypted intake protocol: exact bytes, stable key derivation, wrong-key and key-rotation rejection, tamper detection, truncation, and trailing bytes. Native authentication and sandbox handoff are separate checks.
 
+## SHARP portal preparation
+
+The most recently active viewer sets the order. Once the current item loads, prepare the current photo, then the first photo ahead, then the first behind within the viewer’s configured windows. Skip videos and duplicate sources. Fill two slots in that order, using the previous photo when a slot remains. An open inline portal allows one adjacent photo, forward first. Swiping preserves a matching pass. A tap joins it or uses the baked asset directly, with no second prediction or bake. Cancel and drain stale work before starting another pass. Never schedule ERP automatically.
+
+Use one converter and one prediction or bake at a time across the app. Decode at full resolution and keep all splats. Bake directly into a `PortalLayerAsset`, then release the cloud and temporary renderer. The shared in-memory LRU holds at most two assets and 320 MiB total by `estimatedBytes`. A single asset may exceed 160 MiB. The displayed portal remains usable even if it cannot fit in cache. Invalidate affected assets and work on vault lock, hide, removal, revision change or Photos access loss.
+
+Cache a small, blurred, edge-clamped backdrop with each 2D portal. Reuse the oriented decode and count the backdrop against the byte limit. Fade only the outer 4% on each side into the backdrop. Keep the central 92% × 92% unchanged. If the backdrop is unavailable, show the original layers without fading.
+
+Keep the FP16 model warm after 2D preparation finishes while SHARP has an active viewer. Stop lookahead and unload the model at each of these transitions.
+
+- The last active viewer closes or leaves the active scene.
+- ERP starts. Release the warm model before ERP, then unload again after crop seven, before merge. Keep it unloaded throughout immersive presentation.
+- Compare Apple starts. Finish unloading before requesting the Apple scene. Wait for comparison cleanup before resuming.
+- Experimental SHARP turns off. Empty the cache and finish inline cleanup before restoring the saved Apple setting.
+- A memory warning arrives. Drop all baked entries, the inline portal and pending demand.
+
 ## Scripted transition coverage
 
 Maintain a code-backed inventory of the implicit loading states and every reachable transition. When code adds a transition, add its test. Use a controlled backend for delays/failures and generated real PhotoKit/encrypted-storage fixtures for store boundaries. A source-string check alone does not prove runtime behavior.
@@ -73,9 +89,9 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | One window → two windows → close/background/resume either | Shared request remains live for remaining consumers; fair budgets recover; resumed demand runs. |
 | Show/dismiss More, Move or Settings; toggle Original/Scene | Covering a surface does not kill preparation; scene/original identity stays correct. |
 | Experimental SHARP off → on → off | Original photos and video preloading while on. Turning it off restores the prior Apple Spatial Scene preference and lookahead. |
-| SHARP tap → generate portal layers → show or close inline | Normal 2D SHARP `.portal` stays inside the photo `WindowGroup` with `RealityView` and a rounded `PortalComponent`; it never opens an `ImmersiveSpace`. Reuse a full-quality cached/promoted cloud or convert once, unload Core ML before baking, and pause speculative preparation while the portal asset is displayed. Tapping Spatial Scene again returns to Original and releases the portal asset. Compare Apple shows the same photo in the same window; returning to SHARP restores the baked portal. Navigation, removal, lock, Photos access loss, memory warning and Experimental SHARP off clear the asset and comparison. |
+| SHARP tap → show or close inline | Use the baked layers in a rounded RealityView portal inside the photo window. Check the center stays sharp and leaning sideways reveals blurred edge colors. Original releases the live presentation. Compare Apple keeps the same photo and returns to the baked portal. |
 | ERP menu → generate → open → close or retry | Treat as 180° Equirectangular (ERP) remains the CompositorServices `ImmersiveSpace` path using `.immersive`, `maxSplats: nil`, and the floating Scale / Distance / Recenter / Compare Apple / Close controls. The prior session stops and drains before the next model load. Speculative media work pauses during SHARP and resumes on dismissal. The model unloads before rendering, and ERP removes its crop spool after merging. |
-| SHARP enabled in an active viewer → 2D lookahead → tap, pause or evict | Prepare the current and next eligible photo in playlist order, one conversion at a time. Keep at most two full-quality 2D clouds in a shared memory-only LRU. A tap reuses a cached cloud or joins a matching pass. A different photo or an ERP request cancels and drains lookahead first. Unload the model when the batch ends or stops and before baking portal layers or opening the immersive space. Resume after the inline asset is released or ERP is dismissed when demand remains active. Evict affected clouds on vault lock, hide, removal or Photos access/change. Clear the cloud and portal asset caches on a memory warning or when SHARP is turned off. |
+| SHARP enabled → swipe, compare, pause or evict | Check the order, promotion, byte and entry limits, privacy invalidation and five unload transitions above. Verify a cache hit skips prediction and baking. Measure tap to visible pixels on hardware against the under-16 ms target. |
 | Inline portal → resize or Compare Apple | `RealityView.update` fits the rounded aperture to current `GeometryReader3D` bounds. Only the requesting pane shows the inline controls. Apple comparison shows the same photo in the same window without changing Settings or enabling Apple lookahead. Show SHARP returns to the baked portal; Original releases it and restores the mono photo. |
 | ERP ImmersiveSpace → adjust placement or compare | Only the requesting pane offers controls. Scale, Distance, Recenter, Compare Apple and Close remain in the floating bar. Show Original returns to mono and releases the comparison scene. |
 | SHARP generation or presentation → navigation, removal, lock or access loss | Cancel stale work and dismiss stale scenes. Remove affected cached files on removal, lock or access loss. |

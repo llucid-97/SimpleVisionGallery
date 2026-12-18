@@ -290,6 +290,7 @@ private struct GalleryViewerLoadKey: Equatable {
     let assetID: String?
     let modified: Date?
     let spatial: Bool
+    var sharpEnabled = false
 }
 
 private struct GallerySharpComparisonKey: Equatable {
@@ -344,7 +345,8 @@ private struct GalleryViewerPane: View {
 
     private var loadKey: GalleryViewerLoadKey {
         GalleryViewerLoadKey(assetID: session.currentItem?.localIdentifier,
-            modified: session.currentItem?.modificationDate, spatial: nativeSpatialEnabled)
+            modified: session.currentItem?.modificationDate, spatial: nativeSpatialEnabled,
+            sharpEnabled: experimentalSharpViewerEnabled)
     }
 
     private var activeSharpComparisonKey: GallerySharpComparisonKey? {
@@ -361,7 +363,7 @@ private struct GalleryViewerPane: View {
         return activeSharpComparisonKey == nil && !inlineComparison ? nil : media.sharpComparisonEntity
     }
 
-    private var inlinePortalAsset: PortalLayerAsset? {
+    private var inlinePortalAsset: BakedSharpPortal? {
         guard experimentalSharpViewerEnabled, !vaultCovered,
               session.currentItem?.mediaType == .image else { return nil }
         return sharp.portalAsset(owner: session.id, photoKey: session.currentItem?.cacheKey)
@@ -384,9 +386,9 @@ private struct GalleryViewerPane: View {
 
     private var sharpPrefetchItems: [GalleryMediaItem] {
         guard experimentalSharpViewerEnabled else { return [] }
-        let nextPhoto = session.nextItem.flatMap { $0.mediaType == .image ? $0 : nil }
-            ?? upcomingAssets.first { $0.mediaType == .image }
-        return [session.currentItem, nextPhoto].compactMap { $0 }.filter { $0.mediaType == .image }
+        return [session.currentItem, upcomingAssets.first { $0.mediaType == .image },
+                precedingAssets.first { $0.mediaType == .image }]
+            .compactMap { $0 }.filter { $0.mediaType == .image }
     }
 
     private var prefetchKeys: [GalleryViewerLoadKey] {
@@ -406,8 +408,11 @@ private struct GalleryViewerPane: View {
     }
 
     private func refreshSharpPrefetch() {
+        sharp.setViewerActive(owner: session.id, active: scenePhase == .active,
+                              enabled: experimentalSharpViewerEnabled)
+        guard experimentalSharpViewerEnabled, scenePhase == .active else { return }
         sharp.updatePrefetch(owner: session.id, items: sharpPrefetchItems,
-                             enabled: experimentalSharpViewerEnabled, sceneActive: scenePhase == .active)
+                             ready: loadedKey == loadKey && !media.isLoading)
     }
 
     private var mediaAspectRatio: Double? {
@@ -506,6 +511,7 @@ private struct GalleryViewerPane: View {
         .task(id: loadKey) {
             let requestedKey = loadKey
             loadedKey = nil
+            if experimentalSharpViewerEnabled { refreshSharpPrefetch() }
             if !experimentalSharpViewerEnabled || inlinePortalAsset != nil || sharp.isBuildingInlinePortal(owner: session.id) {
                 sharp.closeInlinePortal(owner: session.id)
                 inlineAppleComparison = false
@@ -529,17 +535,18 @@ private struct GalleryViewerPane: View {
         .task(id: activeSharpComparisonKey) {
             guard let key = activeSharpComparisonKey, let item = session.currentItem,
                   key.photoKey == item.cacheKey, !Task.isCancelled else { return }
+            guard await sharp.beginComparison(owner: session.id) else { return }
             await media.loadSharpComparison(for: item)
         }
         .task(id: inlineComparisonPhotoKey) {
             guard inlineComparisonPhotoKey != nil, let item = session.currentItem, !Task.isCancelled else { return }
+            guard await sharp.beginComparison(owner: session.id) else { return }
             await media.loadSharpComparison(for: item)
         }
         .onDisappear {
             sharpERPTransition?.cancel()
             sharpERPTransition = nil
-            sharp.updatePrefetch(owner: session.id, items: [],
-                                 enabled: experimentalSharpViewerEnabled, sceneActive: false)
+            sharp.unregisterViewer(owner: session.id)
             clearSharpComparison()
             sharp.closeInlinePortal(owner: session.id)
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
@@ -549,6 +556,7 @@ private struct GalleryViewerPane: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             media.setSceneActive(phase == .active)
+            if phase != .active, inlineAppleComparison { clearSharpComparison() }
             refreshPrefetch()
         }
         .onChange(of: loopVideos, initial: true) { _, enabled in
@@ -793,12 +801,12 @@ private struct GalleryViewerPane: View {
         } else if session.currentItem == nil {
             ContentUnavailableView("No items left", systemImage: "photo",
                 description: Text("Moved items stay in their destination album."))
-        } else if let asset = inlinePortalAsset, inlineAppleComparison,
+        } else if inlinePortalAsset != nil, inlineAppleComparison,
                   let entity = comparisonImageEntity {
             GalleryRealityImage(entity: entity, initialYawDegrees: Float(backingYaw),
                 initialPitchDegrees: Float(backingPitch))
-        } else if let asset = inlinePortalAsset {
-            SharpPortalRealityView(asset: asset, initialYawDegrees: Float(backingYaw),
+        } else if let portal = inlinePortalAsset {
+            SharpPortalRealityView(portal: portal, initialYawDegrees: Float(backingYaw),
                 initialPitchDegrees: Float(backingPitch), onFailure: { message in
                     guard let photoKey = session.currentItem?.cacheKey else { return }
                     sharp.inlinePortalFailed(owner: session.id, photoKey: photoKey, message: message)
@@ -1051,6 +1059,7 @@ private struct GalleryViewerPane: View {
         inlineAppleComparison = false
         sharpComparisonKey = nil
         media.clearSharpComparison()
+        sharp.endComparison(owner: session.id, media: media)
     }
 
     private var isVaultItem: Bool { session.currentItem?.vaultRecord != nil }
