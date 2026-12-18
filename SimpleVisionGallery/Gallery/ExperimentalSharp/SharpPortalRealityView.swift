@@ -22,6 +22,7 @@ struct SharpPortalRealityView: View {
             RealityView { content in
                 let generation = UUID()
                 buildGeneration = generation
+                defer { onReady() }
                 do {
                     try await beforeUpload()
                     guard buildGeneration == generation else { return }
@@ -34,7 +35,6 @@ struct SharpPortalRealityView: View {
                     content.add(sceneRoot)
                     fit(sceneRoot, content: content, geometry: geometry)
                     ExperimentalSharpDiagnostics.record("portal_ready")
-                    onReady()
                 } catch {
                     guard !Task.isCancelled, buildGeneration == generation else { return }
                     let description = (error as? PortalViewError)?.errorDescription
@@ -62,6 +62,7 @@ struct SharpPortalRealityView: View {
             buildGeneration = UUID()
             root?.removeFromParent()
             root = nil
+            onReady()
         }
     }
 

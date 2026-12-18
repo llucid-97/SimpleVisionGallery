@@ -622,7 +622,6 @@ private struct GalleryViewerPane: View {
             sharpERPTransition?.cancel()
             sharpERPTransition = nil
             clearSharpComparison()
-            sharp.closeInlinePortal(owner: session.id)
         }
         .onChange(of: session.currentItem?.localIdentifier) { _, newID in
             if let target = moveTarget, target.sessionID == session.id,
