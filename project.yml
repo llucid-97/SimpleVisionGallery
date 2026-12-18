@@ -14,7 +14,7 @@ settings:
 packages:
   SharpSceneViewer:
     url: https://github.com/llucid-97/SharpSceneViewer.git
-    revision: 0734d5d673218b8e30ac6fd30861cb1180c12323
+    revision: ba8789c18bfa90c3cf8d10b375bbaba991738299
 targets:
   SimpleVisionGallery:
     type: application
