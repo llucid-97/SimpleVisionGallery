@@ -39,18 +39,19 @@ enum ERP180PipelineError: Error, LocalizedError {
 }
 
 nonisolated enum ERP180Pipeline {
-    /// Inference receives the crop plus explicit focal length in pixels (768.0).
+    /// Inference receives the crop plus explicit focal length in pixels.
     /// The closure must return canonical local metric Gaussians in the PLY field
     /// convention; it must not return raw decoder tensors or unproject twice.
     typealias Inference = (CGImage, Float) async throws -> [ERP180LocalGaussian]
 
-    /// Runs seven serial model calls, spools each crop immediately, solves scale,
+    /// Runs serial model calls, spools each crop immediately, solves scale,
     /// and streams the merged output to a staged PLY before publishing the files.
     static func generate(
         erp: CGImage,
         inputURL: URL,
         plyURL: URL,
         model: ERP180ModelMetadata,
+        preset: ERP180RigPreset = .standard,
         mode: ERP180OwnershipMode = .feathered,
         maxSplats: Int? = nil,
         inferenceDidFinish: () async -> Void = {},
@@ -81,15 +82,15 @@ nonisolated enum ERP180Pipeline {
         let prepareStart = wholeStart
         let prepared = try ERP180PreparedImage.prepare(erp)
         let prepareSeconds = ProcessInfo.processInfo.systemUptime - prepareStart
-        let spool = try ERP180GaussianSpool(in: stagingDirectory)
+        let spool = try ERP180GaussianSpool(in: stagingDirectory, preset: preset)
         var resampleSeconds = 0.0
-        var inferenceSeconds = Array(repeating: 0.0, count: 7)
-        var inputCounts = Array(repeating: 0, count: 7)
-        var validCropPixels = Array(repeating: 0, count: 7)
+        var inferenceSeconds = Array(repeating: 0.0, count: preset.viewCount)
+        var inputCounts = Array(repeating: 0, count: preset.viewCount)
+        var validCropPixels = Array(repeating: 0, count: preset.viewCount)
 
         do {
             defer { await inferenceDidFinish() }
-            for view in ERP180Rig.defaultSevenView {
+            for view in preset.views {
                 try Task.checkCancellation()
                 let resampleStart = ProcessInfo.processInfo.systemUptime
                 let crop = try ERP180CropResampler.resample(prepared: prepared, view: view, includeValidityMask: true)
@@ -99,7 +100,7 @@ nonisolated enum ERP180Pipeline {
                 } ?? 0
 
                 let inferenceStart = ProcessInfo.processInfo.systemUptime
-                let local = try await inference(crop.image, Float(ERP180Spec.focalLengthPx))
+                let local = try await inference(crop.image, Float(preset.focalLengthPx))
                 inferenceSeconds[view.index] = ProcessInfo.processInfo.systemUptime - inferenceStart
                 inputCounts[view.index] = local.count
                 try Task.checkCancellation()
@@ -119,7 +120,7 @@ nonisolated enum ERP180Pipeline {
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - wholeStart
         let manifest = makeManifest(
-            erp: erp, inputURL: inputURL, inputName: inputName, model: model,
+            erp: erp, inputURL: inputURL, inputName: inputName, model: model, preset: preset,
             diagnostics: diagnostics, mode: mode, maxSplats: maxSplats,
             inputCounts: inputCounts, validCropPixels: validCropPixels,
             timings: ["prepareSRGBSeconds": prepareSeconds,
@@ -162,11 +163,11 @@ nonisolated enum ERP180Pipeline {
     }
 
     private static func makeManifest(
-        erp: CGImage, inputURL: URL, inputName: String, model: ERP180ModelMetadata,
+        erp: CGImage, inputURL: URL, inputName: String, model: ERP180ModelMetadata, preset: ERP180RigPreset,
         diagnostics: ERP180MergeDiagnostics, mode: ERP180OwnershipMode,
         maxSplats: Int?, inputCounts: [Int], validCropPixels: [Int], timings: [String: Any]
     ) -> [String: Any] {
-        let rig: [[String: Any]] = ERP180Rig.defaultSevenView.map { view in
+        let rig: [[String: Any]] = preset.views.map { view in
             ["crop": view.index, "yawRadians": view.yawRadians,
              "pitchRadians": view.pitchRadians,
              "forward": [view.forward.x, view.forward.y, view.forward.z],
@@ -198,11 +199,14 @@ nonisolated enum ERP180Pipeline {
         ]
         return [
             "specVersion": 1,
+            "preset": preset.rawValue,
             "input": ["path": inputURL.path, "relativePath": inputName,
                       "width": erp.width, "height": erp.height],
-            "crop": ["size": ERP180Spec.cropSize, "fovRadians": ERP180Spec.fovRadians,
-                     "focalLengthPx": ERP180Spec.focalLengthPx,
-                     "disparityFactor": Double(ERP180Spec.focalLengthPx) / Double(ERP180Spec.cropSize),
+            "crop": ["size": ERP180Spec.cropSize, "viewCount": preset.viewCount,
+                     "t": preset.t, "featherDeltaRadians": preset.featherDeltaRadians,
+                     "fovRadians": preset.fovRadians,
+                     "focalLengthPx": preset.focalLengthPx,
+                     "disparityFactor": preset.focalLengthPx / Double(ERP180Spec.cropSize),
                      "principalPoint": ERP180Spec.principalPoint,
                      "binCountPhi": ERP180Spec.binCountPhi,
                      "binCountTheta": ERP180Spec.binCountTheta],

@@ -83,7 +83,7 @@ nonisolated public enum ERP180MergeError: Error, LocalizedError {
     case wrongCropCount, invalidRecord(Int,Int), noValidOutput, invalidPLY
     public var errorDescription: String? {
         switch self {
-        case .wrongCropCount: return "ERP180 requires exactly seven crop predictions."
+        case .wrongCropCount: return "ERP180 requires one prediction per rig view."
         case let .invalidRecord(k,i): return "Crop \(k), vertex \(i) contains invalid Gaussian data."
         case .noValidOutput: return "ERP180 produced no valid Gaussian output."
         case .invalidPLY: return "A Gaussian cannot be represented by a valid binary PLY vertex."
@@ -173,7 +173,7 @@ nonisolated public enum ERP180GaussianMerger {
         return s[rank]
     }
 
-    public static func validate(_ g: ERP180LocalGaussian, crop: Int) -> Bool {
+    public static func validate(_ g: ERP180LocalGaussian, crop: Int, preset: ERP180RigPreset = .standard) -> Bool {
         let f = g.fields
         guard f.allSatisfy(\.isFinite) else { return false }
         let p = g.mean
@@ -186,11 +186,11 @@ nonisolated public enum ERP180GaussianMerger {
             let sigma = exp(Double(s))
             guard sigma > 0, sigma.isFinite, Float(sigma).isFinite, Float(sigma) > 0 else { return false }
         }
-        let view = ERP180Rig.defaultSevenView[crop]
+        let view = preset.views[crop]
         let d = simd_normalize(view.rotation * p)
         let c = view.rotation.transpose * d
         guard d.z > 0, c.z > 0 else { return false }
-        return max(abs(c.x/c.z),abs(c.y/c.z)) <= 1.0
+        return max(abs(c.x/c.z),abs(c.y/c.z)) <= preset.t
     }
 
     public static func directionBin(_ d: SIMD3<Double>) -> Int {
@@ -202,12 +202,12 @@ nonisolated public enum ERP180GaussianMerger {
     }
 
     /// Returns optional radial log-depths, where nil is explicitly missing.
-    public static func evidenceMap(for records: [ERP180LocalGaussian], crop: Int) -> [Double?] {
+    public static func evidenceMap(for records: [ERP180LocalGaussian], crop: Int, preset: ERP180RigPreset = .standard) -> [Double?] {
         var bins = Array(repeating: [(Double,Double)](), count: binCount)
-        for g in records where validate(g,crop:crop) && g.alpha >= ERP180Spec.evidenceMinAlpha {
+        for g in records where validate(g,crop:crop, preset: preset) && g.alpha >= ERP180Spec.evidenceMinAlpha {
             let r = simd_length(g.mean)
             guard ERP180Spec.evidenceRadiusRange.contains(r) else { continue }
-            let d = simd_normalize(ERP180Rig.defaultSevenView[crop].rotation * g.mean)
+            let d = simd_normalize(preset.views[crop].rotation * g.mean)
             bins[directionBin(d)].append((log(r),g.alpha))
         }
         return bins.map { samples in
@@ -222,10 +222,10 @@ nonisolated public enum ERP180GaussianMerger {
         }
     }
 
-    public static func solveScales(_ maps: [[Double?]]) -> ERP180ScaleDiagnostics {
-        precondition(maps.count == 7 && maps.allSatisfy { $0.count == binCount })
+    public static func solveScales(_ maps: [[Double?]], preset: ERP180RigPreset = .standard) -> ERP180ScaleDiagnostics {
+        precondition(maps.count == preset.viewCount && maps.allSatisfy { $0.count == binCount })
         var edges:[ERP180ScaleEdge]=[]
-        for i in 0..<7 { for j in (i+1)..<7 {
+        for i in 0..<preset.viewCount { for j in (i+1)..<preset.viewCount {
             var v:[Double]=[]
             for b in 0..<binCount { if let a=maps[i][b],let c=maps[j][b] { v.append(a-c) } }
             guard v.count >= ERP180Spec.minPairOverlapBins,
@@ -235,12 +235,12 @@ nonisolated public enum ERP180GaussianMerger {
             guard spread <= ERP180Spec.maxPairLogRatioIQR, abs(q50) <= log(4) else { continue }
             edges.append(.init(i:i,j:j,sharedBins:v.count,delta:q50,iqr:spread,weight:Double(v.count)/pow(max(spread,0.02),2)))
         }}
-        var adj=Array(repeating:[Int](),count:7)
+        var adj=Array(repeating:[Int](),count: preset.viewCount)
         for (eidx,e) in edges.enumerated() { adj[e.i].append(eidx); adj[e.j].append(eidx) }
-        var seen=Array(repeating:false,count:7), componentIDs=Array(repeating:-1,count:7)
-        var x=Array(repeating:0.0,count:7), unclamped=x, clamped=Array(repeating:false,count:7)
+        var seen=Array(repeating:false,count: preset.viewCount), componentIDs=Array(repeating:-1,count: preset.viewCount)
+        var x=Array(repeating:0.0,count: preset.viewCount), unclamped=x, clamped=Array(repeating:false,count: preset.viewCount)
         var components:[ERP180ScaleComponent]=[]
-        for seed in 0..<7 where !seen[seed] {
+        for seed in 0..<preset.viewCount where !seen[seed] {
             var stack=[seed], members:[Int]=[]; seen[seed]=true
             while let n=stack.popLast() { members.append(n); for ei in adj[n] { let e=edges[ei], m=e.i == n ? e.j : e.i; if !seen[m] {seen[m]=true;stack.append(m)} } }
             members.sort(); let id=components.count, anchor = members.contains(0) ? 0 : members[0]
@@ -288,20 +288,21 @@ nonisolated public enum ERP180GaussianMerger {
         return x.allSatisfy(\.isFinite) ? x : nil
     }
 
-    public static func ownership(direction raw: SIMD3<Double>, maps:[[Double?]], mode:ERP180OwnershipMode = .feathered) -> ERP180Ownership? {
+    public static func ownership(direction raw: SIMD3<Double>, maps:[[Double?]], mode:ERP180OwnershipMode = .feathered, preset: ERP180RigPreset = .standard) -> ERP180Ownership? {
         let d=simd_normalize(raw)
         guard d.z>0 else{return nil}
-        let rig=ERP180Rig.defaultSevenView
+        let rig=preset.views
         var candidates:[(id:Int,gamma:Double)]=[]
         for v in rig {
             let c=v.rotation.transpose*d
-            guard c.z>0, max(abs(c.x/c.z),abs(c.y/c.z))<=1 else{continue}
+            guard c.z>0, max(abs(c.x/c.z),abs(c.y/c.z)) <= preset.t else{continue}
             candidates.append((v.index,acos(max(-1,min(1,simd_dot(d,v.forward))))) )
         }
         guard !candidates.isEmpty else{return nil}
         candidates.sort { $0.gamma == $1.gamma ? $0.id<$1.id : $0.gamma<$1.gamma }
         let owner=candidates[0].id, minGamma=candidates[0].gamma
-        let near=candidates.filter{$0.gamma-minGamma < 4 * .pi / 180}
+        let delta = preset.featherDeltaRadians
+        let near=candidates.filter{$0.gamma-minGamma < delta}
         var feather = mode == .feathered
         var conflictFallback = false
         if feather {
@@ -310,7 +311,6 @@ nonisolated public enum ERP180GaussianMerger {
             if vals.count != near.count || (vals.max()! - vals.min()!) > ERP180Spec.seamDepthDisagreementLog { feather=false; conflictFallback=true }
         }
         if !feather { return .init(candidates:candidates.map(\.id),weights:candidates.map{$0.id == owner ? 1 : 0},owner:owner,feathered:false,depthConflictFallback:conflictFallback) }
-        let delta=ERP180Spec.featherDeltaRadians
         let hs=near.map{0.5*(1+cos(Double.pi*($0.gamma-minGamma)/delta))}
         let total=hs.reduce(0,+)
         var weights=Array(repeating:0.0,count:candidates.count)
@@ -320,9 +320,9 @@ nonisolated public enum ERP180GaussianMerger {
         return .init(candidates:candidates.map(\.id),weights:weights,owner:owner,feathered:true,depthConflictFallback:false)
     }
 
-    public static func transform(_ g: ERP180LocalGaussian, crop: Int, scale a: Double) -> ERP180LocalGaussian? {
-        guard validate(g,crop:crop),a>0 else{return nil}
-        let view=ERP180Rig.defaultSevenView[crop]
+    public static func transform(_ g: ERP180LocalGaussian, crop: Int, scale a: Double, preset: ERP180RigPreset = .standard) -> ERP180LocalGaussian? {
+        guard validate(g,crop:crop, preset: preset),a>0 else{return nil}
+        let view=preset.views[crop]
         let p=view.rotation*g.mean*a
         let q=(view.quaternion * g.localQuaternion).normalized
         let qwxyz=canonicalWXYZ(q)
@@ -346,36 +346,36 @@ nonisolated public enum ERP180GaussianMerger {
 
     /// Two logical passes over crop predictions; only one crop is transformed at
     /// a time. The returned values are ordered by source crop and vertex.
-    public static func merge(_ crops:[[ERP180LocalGaussian]], mode:ERP180OwnershipMode = .feathered, maxSplats:Int? = nil) throws -> (records:[ERP180MergedGaussian], diagnostics:ERP180MergeDiagnostics) {
-        guard crops.count==7 else{throw ERP180MergeError.wrongCropCount}
+    public static func merge(_ crops:[[ERP180LocalGaussian]], mode:ERP180OwnershipMode = .feathered, maxSplats:Int? = nil, preset: ERP180RigPreset = .standard) throws -> (records:[ERP180MergedGaussian], diagnostics:ERP180MergeDiagnostics) {
+        guard crops.count == preset.viewCount else{throw ERP180MergeError.wrongCropCount}
         var maps=[[Double?]](), validated=[Int](), rejectedInvalid=0, rejectedGeometry=0, rejectedBack=0, rejectedCrop=0, seamFallbacks=0
         for (k,crop) in crops.enumerated() {
             var good=0
             for g in crop {
                 if g.fields.contains(where:{ !$0.isFinite }) {rejectedInvalid += 1;continue}
-                if !validate(g,crop:k) {
+                if !validate(g,crop:k, preset: preset) {
                     rejectedGeometry += 1
-                    if simd_length(g.mean)>0 && (ERP180Rig.defaultSevenView[k].rotation*g.mean).z<=0 {rejectedBack += 1}else{rejectedCrop += 1}
+                    if simd_length(g.mean)>0 && (preset.views[k].rotation*g.mean).z<=0 {rejectedBack += 1}else{rejectedCrop += 1}
                     continue
                 };good += 1
             }
-            validated.append(good); maps.append(evidenceMap(for:crop,crop:k))
+            validated.append(good); maps.append(evidenceMap(for:crop,crop:k, preset: preset))
         }
-        let scaleDiag=solveScales(maps)
+        let scaleDiag=solveScales(maps, preset: preset)
         let alignedMaps=alignedDepthMaps(maps,scales:scaleDiag.scales)
         var result=[ERP180MergedGaussian](), rejectedOwn=0, rejectedAlpha=0, preBudgetCount=0
         var candidates=[ERP180MergedGaussian]()
-        for k in 0..<7 { for (i,g) in crops[k].enumerated() {
-            guard validate(g,crop:k) else {continue}
-            let p=ERP180Rig.defaultSevenView[k].rotation*g.mean*scaleDiag.scales[k], radius=simd_length(p)
+        for k in 0..<preset.viewCount { for (i,g) in crops[k].enumerated() {
+            guard validate(g,crop:k, preset: preset) else {continue}
+            let p=preset.views[k].rotation*g.mean*scaleDiag.scales[k], radius=simd_length(p)
             guard radius>0 else{continue};let d=p/radius
-            guard let ownership=ownership(direction:d,maps:alignedMaps,mode:mode), let own=ownership.candidates.firstIndex(of:k) else{rejectedOwn += 1;continue}
+            guard let ownership=ownership(direction:d,maps:alignedMaps,mode:mode, preset: preset), let own=ownership.candidates.firstIndex(of:k) else{rejectedOwn += 1;continue}
             if ownership.depthConflictFallback {seamFallbacks += 1}
             let w=ownership.weights[own]
             guard w>0 else{rejectedOwn += 1;continue}
             let alpha=w*g.alpha
             guard alpha >= ERP180Spec.alphaMin else{rejectedAlpha += 1;continue}
-            guard let transformed=transform(g,crop:k,scale:scaleDiag.scales[k]) else {continue}
+            guard let transformed=transform(g,crop:k,scale:scaleDiag.scales[k], preset: preset) else {continue}
             let bounded=max(ERP180Spec.epsilonAlpha,min(1-ERP180Spec.epsilonAlpha,alpha))
             let out=ERP180LocalGaussian(x:transformed.x,y:transformed.y,z:transformed.z,fDC0:transformed.fDC0,fDC1:transformed.fDC1,fDC2:transformed.fDC2,
               opacityLogit:Float(ERP180LocalGaussian.logit(bounded)),scale0:transformed.scale0,scale1:transformed.scale1,scale2:transformed.scale2,
@@ -386,7 +386,7 @@ nonisolated public enum ERP180GaussianMerger {
         }}
         result=candidates.sorted { $0.cropID == $1.cropID ? $0.vertexID<$1.vertexID : $0.cropID<$1.cropID }
         guard !result.isEmpty else{throw ERP180MergeError.noValidOutput}
-        var retained=Array(repeating:0,count:7);for r in result {retained[r.cropID]+=1}
+        var retained=Array(repeating:0,count: preset.viewCount);for r in result {retained[r.cropID]+=1}
         let diag=ERP180MergeDiagnostics(scales:scaleDiag,inputCounts:crops.map(\.count),validatedCounts:validated,retainedCounts:retained,
             rejectedInvalid:rejectedInvalid,rejectedGeometry:rejectedGeometry,rejectedOwnership:rejectedOwn,rejectedAlpha:rejectedAlpha,
             rejectedBackHemisphere:rejectedBack,rejectedSourceCrop:rejectedCrop,seamConflictFallbacks:seamFallbacks,
@@ -410,17 +410,19 @@ nonisolated public enum ERP180GaussianMerger {
         return data
     }
 
-    public static func cameraJSON(sourceImage:String) throws -> Data {
-        let value:[String:Any] = ["imageWidth":1536,"imageHeight":1536,"fx":768.0,"fy":768.0,"cx":768.0,"cy":768.0,
+    public static func cameraJSON(sourceImage:String, preset: ERP180RigPreset = .standard) throws -> Data {
+        let value:[String:Any] = ["imageWidth": ERP180Spec.cropSize, "imageHeight": ERP180Spec.cropSize,
+          "fx": preset.focalLengthPx, "fy": preset.focalLengthPx,
+          "cx": ERP180Spec.principalPoint, "cy": ERP180Spec.principalPoint,
           "sourceImage":sourceImage,"projection":"immersive180","horizontalFovDegrees":180,"verticalFovDegrees":180,"metricScale":true]
         let data=try JSONSerialization.data(withJSONObject:value,options:[.prettyPrinted,.sortedKeys])
         return data
     }
 
-    public static func write(records:[ERP180MergedGaussian], plyURL:URL, sourceImage:String) throws {
+    public static func write(records:[ERP180MergedGaussian], plyURL:URL, sourceImage:String, preset: ERP180RigPreset = .standard) throws {
         try plyData(records).write(to:plyURL,options:.atomic)
         let sidecar=plyURL.deletingPathExtension().appendingPathExtension("camera.json")
-        try cameraJSON(sourceImage:sourceImage).write(to:sidecar,options:.atomic)
+        try cameraJSON(sourceImage:sourceImage, preset: preset).write(to:sidecar,options:.atomic)
     }
 }
 
@@ -429,21 +431,27 @@ nonisolated public enum ERP180GaussianMerger {
 nonisolated public final class ERP180GaussianSpool {
     private let directory: URL
     private var files: [URL]
-    private var counts = Array(repeating: 0, count: 7)
-    private var validCounts = Array(repeating: 0, count: 7)
-    private var spooledCounts = Array(repeating: 0, count: 7)
-    private var appended = Array(repeating: false, count: 7)
+    private let preset: ERP180RigPreset
+    private var counts: [Int]
+    private var validCounts: [Int]
+    private var spooledCounts: [Int]
+    private var appended: [Bool]
     private var passOneRejections = (invalid:0,geometry:0,back:0,crop:0)
     private var maps = [[Double?]]()
     private var finished = false
 
-    public init(in parent: URL = FileManager.default.temporaryDirectory) throws {
+    public init(in parent: URL = FileManager.default.temporaryDirectory, preset: ERP180RigPreset = .standard) throws {
+        self.preset = preset
+        counts = Array(repeating: 0, count: preset.viewCount)
+        validCounts = counts
+        spooledCounts = counts
+        appended = Array(repeating: false, count: preset.viewCount)
         let dir=parent.appendingPathComponent("erp180-spool-\(UUID().uuidString)", isDirectory: true)
         directory=dir
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data().write(to: dir.appendingPathComponent(".delete"))
-        files = (0..<7).map { dir.appendingPathComponent("crop-\($0).bin") }
-        maps = Array(repeating: Array(repeating: nil, count: ERP180GaussianMerger.binCount), count: 7)
+        files = (0..<preset.viewCount).map { dir.appendingPathComponent("crop-\($0).bin") }
+        maps = Array(repeating: Array(repeating: nil, count: ERP180GaussianMerger.binCount), count: preset.viewCount)
         for url in files { _ = FileManager.default.createFile(atPath: url.path, contents: Data()) }
     }
 
@@ -452,10 +460,10 @@ nonisolated public final class ERP180GaussianSpool {
     /// Append exactly once for each crop. Invalid records are rejected before
     /// spooling; source vertex IDs remain explicit in the internal file.
     public func append(cropID: Int, records: [ERP180LocalGaussian]) throws {
-        guard !finished, (0..<7).contains(cropID), !appended[cropID] else { throw ERP180MergeError.wrongCropCount }
+        guard !finished, (0..<preset.viewCount).contains(cropID), !appended[cropID] else { throw ERP180MergeError.wrongCropCount }
         appended[cropID]=true
         counts[cropID] = records.count
-        maps[cropID] = ERP180GaussianMerger.evidenceMap(for: records, crop: cropID)
+        maps[cropID] = ERP180GaussianMerger.evidenceMap(for: records, crop: cropID, preset: preset)
         let handle = try FileHandle(forWritingTo: files[cropID])
         defer { try? handle.close() }
         for start in stride(from:0,to:records.count,by:4096) {
@@ -464,9 +472,9 @@ nonisolated public final class ERP180GaussianSpool {
             for (localIndex,record) in records[start..<min(start+4096,records.count)].enumerated() {
                 let vertexID=start+localIndex
                 guard record.fields.allSatisfy(\.isFinite) else {passOneRejections.invalid += 1;continue}
-                guard ERP180GaussianMerger.validate(record,crop:cropID) else {
+                guard ERP180GaussianMerger.validate(record,crop:cropID, preset: preset) else {
                     passOneRejections.geometry += 1
-                    if simd_length(record.mean)>0 && (ERP180Rig.defaultSevenView[cropID].rotation*record.mean).z<=0 {passOneRejections.back += 1}else{passOneRejections.crop += 1}
+                    if simd_length(record.mean)>0 && (preset.views[cropID].rotation*record.mean).z<=0 {passOneRejections.back += 1}else{passOneRejections.crop += 1}
                     continue
                 }
                 var vertexBits=UInt64(vertexID).littleEndian;withUnsafeBytes(of:&vertexBits){buffer.append(contentsOf:$0)}
@@ -500,15 +508,15 @@ nonisolated public final class ERP180GaussianSpool {
     private func merged(_ g: ERP180LocalGaussian, crop: Int, vertex: Int, scales: ERP180ScaleDiagnostics, aligned:[[Double?]],
                         mode: ERP180OwnershipMode, rejected: inout (invalid:Int,geometry:Int,ownership:Int,alpha:Int,back:Int,crop:Int,seam:Int)) -> ERP180MergedGaussian? {
         guard g.fields.allSatisfy(\.isFinite) else { rejected.invalid += 1; return nil }
-        guard ERP180GaussianMerger.validate(g,crop:crop) else {
+        guard ERP180GaussianMerger.validate(g,crop:crop, preset: preset) else {
             rejected.geometry += 1
-            if simd_length(g.mean)>0 && (ERP180Rig.defaultSevenView[crop].rotation*g.mean).z<=0 {rejected.back += 1}else{rejected.crop += 1}
+            if simd_length(g.mean)>0 && (preset.views[crop].rotation*g.mean).z<=0 {rejected.back += 1}else{rejected.crop += 1}
             return nil
         }
-        guard let transformed = ERP180GaussianMerger.transform(g,crop:crop,scale:scales.scales[crop]) else { rejected.geometry += 1; return nil }
-        let p = ERP180Rig.defaultSevenView[crop].rotation*g.mean*scales.scales[crop], radius = simd_length(p)
+        guard let transformed = ERP180GaussianMerger.transform(g,crop:crop,scale:scales.scales[crop], preset: preset) else { rejected.geometry += 1; return nil }
+        let p = preset.views[crop].rotation*g.mean*scales.scales[crop], radius = simd_length(p)
         guard radius > 0 else {rejected.ownership += 1;return nil}
-        guard let own = ERP180GaussianMerger.ownership(direction:p/radius,maps:aligned,mode:mode) else {rejected.ownership += 1;return nil}
+        guard let own = ERP180GaussianMerger.ownership(direction:p/radius,maps:aligned,mode:mode, preset: preset) else {rejected.ownership += 1;return nil}
         if own.depthConflictFallback {rejected.seam += 1}
         guard let idx=own.candidates.firstIndex(of:crop), own.weights[idx] > 0 else { rejected.ownership += 1; return nil }
         let alpha = own.weights[idx] * g.alpha
@@ -523,10 +531,10 @@ nonisolated public final class ERP180GaussianSpool {
     /// Convenience for small tests and consumers that need an in-memory result.
     public func finish(mode: ERP180OwnershipMode = .feathered, maxSplats: Int? = nil) throws -> (records:[ERP180MergedGaussian], diagnostics:ERP180MergeDiagnostics) {
         try ensureComplete()
-        let scales=ERP180GaussianMerger.solveScales(maps)
+        let scales=ERP180GaussianMerger.solveScales(maps, preset: preset)
         let aligned=ERP180GaussianMerger.alignedDepthMaps(maps,scales:scales.scales)
         var rejected=(invalid:passOneRejections.invalid,geometry:passOneRejections.geometry,ownership:0,alpha:0,back:passOneRejections.back,crop:passOneRejections.crop,seam:0), values=[ERP180MergedGaussian]()
-        for crop in 0..<7 {
+        for crop in 0..<preset.viewCount {
             let data=try Data(contentsOf:files[crop])
             for i in 0..<spooledCounts[crop] {
                 let offset=i*64,vertex=readVertexID(data,offset:offset)
@@ -537,7 +545,7 @@ nonisolated public final class ERP180GaussianSpool {
         if let m=maxSplats,m>0,values.count>m { var heap=[ERP180MergedGaussian]();for value in values{ERP180GaussianMerger.retainTop(value,in:&heap,limit:m)};values=heap }
         values.sort{$0.cropID == $1.cropID ? $0.vertexID<$1.vertexID : $0.cropID<$1.cropID}
         guard !values.isEmpty else{throw ERP180MergeError.noValidOutput}
-        var retained=Array(repeating:0,count:7);values.forEach{retained[$0.cropID]+=1}
+        var retained=Array(repeating:0,count: preset.viewCount);values.forEach{retained[$0.cropID]+=1}
         return(values,ERP180MergeDiagnostics(scales:scales,inputCounts:counts,validatedCounts:validCounts,retainedCounts:retained,rejectedInvalid:rejected.invalid,rejectedGeometry:rejected.geometry,rejectedOwnership:rejected.ownership,rejectedAlpha:rejected.alpha,rejectedBackHemisphere:rejected.back,rejectedSourceCrop:rejected.crop,seamConflictFallbacks:rejected.seam,budgetPruned:preBudget-values.count,preBudgetCount:preBudget,postBudgetCount:values.count,ownershipMode:mode))
     }
 
@@ -547,15 +555,15 @@ nonisolated public final class ERP180GaussianSpool {
                        maxSplats: Int? = nil) throws -> ERP180MergeDiagnostics {
         try ensureComplete()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let scales=ERP180GaussianMerger.solveScales(maps)
+        let scales=ERP180GaussianMerger.solveScales(maps, preset: preset)
         let aligned=ERP180GaussianMerger.alignedDepthMaps(maps,scales:scales.scales)
-        var rejected=(invalid:passOneRejections.invalid,geometry:passOneRejections.geometry,ownership:0,alpha:0,back:passOneRejections.back,crop:passOneRejections.crop,seam:0), retained=Array(repeating:0,count:7)
+        var rejected=(invalid:passOneRejections.invalid,geometry:passOneRejections.geometry,ownership:0,alpha:0,back:passOneRejections.back,crop:passOneRejections.crop,seam:0), retained=Array(repeating:0,count: preset.viewCount)
         let bodyURL=directory.appendingPathComponent("vertices.bin")
         _ = FileManager.default.createFile(atPath:bodyURL.path,contents:Data())
         let body=try FileHandle(forWritingTo:bodyURL); defer{try? body.close()}
         var capped=[ERP180MergedGaussian](), preBudget=0
         var outputBatch=Data();outputBatch.reserveCapacity(4096*56);var batchRecords=0
-        for crop in 0..<7 {
+        for crop in 0..<preset.viewCount {
             let input=try FileHandle(forReadingFrom:files[crop]); defer{try? input.close()}
             var scanned=0
             while scanned < spooledCounts[crop] {
@@ -607,7 +615,7 @@ nonisolated public final class ERP180GaussianSpool {
         }
         try reader.close();try out.close()
         let sidecar=plyURL.deletingPathExtension().appendingPathExtension("camera.json")
-        try ERP180GaussianMerger.cameraJSON(sourceImage:sourceImage).write(to:sidecar,options:.atomic)
+        try ERP180GaussianMerger.cameraJSON(sourceImage:sourceImage, preset: preset).write(to:sidecar,options:.atomic)
         let post=retained.reduce(0,+)
         return ERP180MergeDiagnostics(scales:scales,inputCounts:counts,validatedCounts:validCounts,retainedCounts:retained,rejectedInvalid:rejected.invalid,rejectedGeometry:rejected.geometry,rejectedOwnership:rejected.ownership,rejectedAlpha:rejected.alpha,rejectedBackHemisphere:rejected.back,rejectedSourceCrop:rejected.crop,seamConflictFallbacks:rejected.seam,budgetPruned:max(0,preBudget-post),preBudgetCount:preBudget,postBudgetCount:post,ownershipMode:mode)
     }

@@ -2,6 +2,20 @@ import Foundation
 import CryptoKit
 
 @main struct TransferStorageTests {
+    // A background host can coalesce a 20 ms Task.sleep with the 200 ms injected delay.
+    // Schedule a strict main-queue wakeup so the 150 ms check measures main actor stalls.
+    @MainActor static func sampleMainActorDelay() async {
+        await withCheckedContinuation { continuation in
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer.setEventHandler {
+                timer.cancel()
+                continuation.resume()
+            }
+            timer.schedule(deadline: .now() + .milliseconds(20), leeway: .nanoseconds(0))
+            timer.resume()
+        }
+    }
+
     @MainActor static func waitFor(_ step: String) async throws {
         for _ in 0..<200 {
             if TransferProbe.seen(step) { return }
@@ -26,7 +40,7 @@ import CryptoKit
         let create = Task { try await storage.createItemForTransfer(id: record.id) }
         try await waitFor("create")
         let start = ContinuousClock.now
-        try await Task.sleep(nanoseconds: 20_000_000)
+        await sampleMainActorDelay()
         precondition(start.duration(to: .now) < .milliseconds(150), "main actor stalled during generated staging delay")
         let item = try await create.value
         let writer = try await Task.detached { try item.writer(resourceID: record.resources[0].id) }.value
@@ -34,7 +48,7 @@ import CryptoKit
         let commit = Task { try await storage.commitTransfer(record, from: item, sourceAlbums: record.albums) }
         try await waitFor("commit")
         let commitStart = ContinuousClock.now
-        try await Task.sleep(nanoseconds: 20_000_000)
+        await sampleMainActorDelay()
         precondition(commitStart.duration(to: .now) < .milliseconds(150), "main actor stalled during generated commit delay")
         try await commit.value
         var changed = record; changed.state = .privateItem

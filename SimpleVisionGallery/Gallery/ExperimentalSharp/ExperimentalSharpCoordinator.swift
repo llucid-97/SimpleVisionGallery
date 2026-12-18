@@ -93,6 +93,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private struct CacheKey: Hashable {
         let source: Source
         let mode: SplatViewingMode
+        var preset: ERP180RigPreset = .standard
     }
 
     private struct CachedScene {
@@ -113,8 +114,8 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private static let cacheDirectory = FileManager.default.temporaryDirectory
         .appending(path: "gallery-experimental-sharp", directoryHint: .isDirectory)
-    private static let cacheByteLimit = 384 * 1024 * 1024
-    private static let cacheEntryLimit = 4
+    private static let cacheByteLimit = 1024 * 1024 * 1024
+    private static let cacheEntryLimit = 2
     private static let portalAssetLimit = 2
     private static let portalByteLimit = 320 * 1024 * 1024
 
@@ -696,7 +697,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     func start(item: GalleryMediaItem, owner: UUID, mode: SplatViewingMode,
-               open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction, media: GalleryViewerMedia) {
+               preset: ERP180RigPreset = .highPPD, open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction, media: GalleryViewerMedia) {
         guard canStart, mode == .immersive, activeViewers.contains(owner), Self.prefetchEnabled else { return }
         statusOwner = owner
         error = nil
@@ -704,7 +705,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             error = "Sharp.mlmodelc is missing. Add it to the app bundle or Documents."
             return
         }
-        let key = CacheKey(source: Source(item), mode: mode)
+        let key = CacheKey(source: Source(item), mode: mode, preset: preset)
         let token = UUID()
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
         let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
@@ -767,7 +768,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete])
             let url = try await Self.generateERP(image: input.image, model: model, directory: request.directory,
-                                                converter: converter, progress: progress)
+                                                preset: key.preset, converter: converter, progress: progress)
             try Task.checkCancellation()
             try verifyAccess(to: key.source)
             try remember(url, directory: request.directory, for: key)
@@ -1044,7 +1045,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     @concurrent
-    nonisolated private static func generateERP(image: CGImage, model: URL, directory: URL,
+    nonisolated private static func generateERP(image: CGImage, model: URL, directory: URL, preset: ERP180RigPreset,
                                               converter: SharpImageConverter,
                                               progress: @escaping @Sendable (String) -> Void) async throws -> URL {
         try Task.checkCancellation()
@@ -1053,13 +1054,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let result = try await ERP180Pipeline.generate(
             erp: image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
             model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
-            maxSplats: nil, inferenceDidFinish: {
+            preset: preset, maxSplats: nil, inferenceDidFinish: {
                 await converter.unloadModel()
                 progress("Merging 180° scene…")
             }
         ) { image, focalLength in
             crop += 1
-            progress("Generating crop \(crop) of 7…")
+            progress("Generating crop \(crop) of \(preset.viewCount)…")
             let cloud = try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
                 sourceImage: "photo", modelURL: model, keepModelLoaded: true)
             try Task.checkCancellation()
