@@ -75,7 +75,7 @@ Keep the FP16 model warm after 2D preparation finishes while SHARP has an active
 - ERP starts. Release the warm model before ERP, then unload again after crop seven, before merge. Keep it unloaded throughout immersive presentation.
 - Compare Apple starts. Finish unloading before requesting the Apple scene. Wait for comparison cleanup before resuming.
 - Experimental SHARP turns off. Empty the cache and finish inline cleanup before restoring the saved Apple setting.
-- A memory warning arrives. Drop all baked entries, the inline portal and pending demand.
+- A memory warning arrives. Drop cached entries and pending demand. Keep the foreground portal and any work preparing it alive. Pause neighbor prediction until the portal upload finishes.
 
 ## Scripted transition coverage
 

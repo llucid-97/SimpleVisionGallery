@@ -808,7 +808,10 @@ private struct GalleryViewerPane: View {
                 initialPitchDegrees: Float(backingPitch))
         } else if let portal = inlinePortalAsset {
             SharpPortalRealityView(portal: portal, initialYawDegrees: Float(backingYaw),
-                initialPitchDegrees: Float(backingPitch), onFailure: { message in
+                initialPitchDegrees: Float(backingPitch),
+                beforeUpload: { try await sharp.beginPortalUpload(portal) },
+                onReady: { sharp.portalReady(portal) },
+                onFailure: { message in
                     guard let photoKey = session.currentItem?.cacheKey else { return }
                     sharp.inlinePortalFailed(owner: session.id, photoKey: photoKey, message: message)
                 })
