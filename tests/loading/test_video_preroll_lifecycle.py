@@ -120,7 +120,12 @@ func makeSpatialVideoPlayerComponent(for player: AVPlayer) async -> VideoPlayerC
 }
 final class AVPlayer {
     var currentItem: AVPlayerItem?
-    var status: FakeStatus
+    private var playbackStatus: FakeStatus
+    private(set) var statusReads = 0
+    var status: FakeStatus {
+        get { statusReads += 1; return playbackStatus }
+        set { playbackStatus = newValue }
+    }
     var error: Error?
     var isMuted = false
     var volume: Float = 1
@@ -133,7 +138,7 @@ final class AVPlayer {
     init(playerItem: AVPlayerItem?) {
         self.currentItem = playerItem
         let asset = playerItem?.asset
-        self.status = asset?.playerReadyDelay == nil ? .unknown : .readyToPlay
+        self.playbackStatus = asset?.playerReadyDelay == nil ? .unknown : .readyToPlay
         if let asset, let delay = asset.playerReadyDelay, delay > 0 {
             status = .unknown
             Task { try? await Task.sleep(for: .milliseconds(delay)); self.status = .readyToPlay }
@@ -192,6 +197,8 @@ cache_stub = r'''enum GalleryViewerPreferences {
         var claimedSurface: (owner: UUID, entity: Entity, fitted: Bool)?
     }
     var videoPrerollReservation: VideoPrerollReservation?
+    var speculativePrerolls: [UUID: Task<Void, Never>] = [:]
+    var isPrefetchPausedForSharp = false
     struct FakeMedia { var pixelCost = 0 }
     struct Retained { var owners: Set<UUID>; var media = FakeMedia() }
     var demands: [UUID: [String]] = [:]
@@ -222,14 +229,19 @@ func tick(_ ms: UInt64 = 30) async { try? await Task.sleep(for: .milliseconds(ms
 
 @MainActor func runTests() async {
     // Readiness gate: neither incomplete item nor incomplete player may preroll.
-    let bothReadyAsset = AVAsset(itemReadyDelay: 45, playerReadyDelay: 90, prerollDelay: 1)
+    let bothReadyAsset = AVAsset(itemReadyDelay: nil, playerReadyDelay: nil, prerollDelay: 1)
     let readyVideo = GalleryPreparedVideo(asset: bothReadyAsset)
     let readyTask = Task { try await readyVideo.preparePreroll(id: UUID()) }
-    await tick(65)
-    check(readyVideo.hasPrerolledPlayer, "player is installed while waiting for readiness")
-    check(readyVideo.testPlayer!.prerollStarts == 0, "no preroll until BOTH statuses are ready")
-    try? await readyTask.value
-    check(readyVideo.testPlayer!.prerollStarts == 1, "preroll starts after both statuses are ready")
+    let waitingForReadiness = await waitUntil { (readyVideo.testPlayer?.statusReads ?? 0) > 0 }
+    check(waitingForReadiness, "player is installed while waiting for readiness")
+    let readinessPlayer = readyVideo.testPlayer!
+    readinessPlayer.currentItem!.status = .readyToPlay
+    let reads = readinessPlayer.statusReads
+    let checkedPlayerStatus = await waitUntil { readinessPlayer.statusReads > reads }
+    check(checkedPlayerStatus && readinessPlayer.prerollStarts == 0, "no preroll until BOTH statuses are ready")
+    readinessPlayer.status = .readyToPlay
+    do { try await readyTask.value } catch { fatalError("preroll failed after both statuses became ready: \(error)") }
+    check(readinessPlayer.prerollStarts == 1, "preroll starts after both statuses are ready")
     check(!readyVideo.testPlayer!.isPlaying, "warm player remains paused")
     check(readyVideo.testPlayer!.isMuted && readyVideo.testPlayer!.volume == 0, "warm player is muted")
 
@@ -242,6 +254,8 @@ func tick(_ ms: UInt64 = 30) async { try? await Task.sleep(for: .milliseconds(ms
     check(taken.currentItem!.preferredForwardBufferDuration == 0, "take resets foreground buffer duration")
     check(!taken.isPlaying, "taken player is not autoplayed by preroll")
     check(!readyVideo.hasPrerolledPlayer, "take consumes the preroll")
+    bothReadyAsset.itemReadyDelay = 0
+    bothReadyAsset.playerReadyDelay = 0
     let independent = productionForegroundHandoff(video: readyVideo, avAsset: bothReadyAsset).player
     check(independent !== taken, "second consumer builds an independent foreground player")
     check(independent.currentItem !== taken.currentItem, "independent consumer gets an independent item")

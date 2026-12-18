@@ -76,17 +76,11 @@ struct SimpleVisionGalleryApp: App {
 
         #if os(visionOS)
         ImmersiveSpace(id: ExperimentalSharpSpace.id) {
-            let scene = ExperimentalSharpCoordinator.shared.presentation
+            let token = ExperimentalSharpCoordinator.shared.rendererToken
             CompositorLayer(configuration: ExperimentalSharpLayerConfiguration()) { layer in
-                guard let scene else { return }
-                SplatVisionRenderer.start(layer, sceneURL: scene.url, viewingModeOverride: scene.mode) { error in
-                    Task { @MainActor in
-                        ExperimentalSharpCoordinator.shared.rendererFailed(token: scene.token, message: error)
-                    }
-                } onStopped: {
-                    Task { @MainActor in
-                        ExperimentalSharpCoordinator.shared.rendererStopped(token: scene.token)
-                    }
+                guard let token else { return }
+                Task { @MainActor in
+                    ExperimentalSharpCoordinator.shared.startRenderer(layer, token: token)
                 }
             }
         }

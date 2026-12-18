@@ -292,6 +292,11 @@ private struct GalleryViewerLoadKey: Equatable {
     let spatial: Bool
 }
 
+private struct GallerySharpComparisonKey: Equatable {
+    let presentationToken: UUID
+    let photoKey: String
+}
+
 private struct GalleryViewerPane: View {
     @ObservedObject var session: GalleryViewerSession
     @Binding var moveTarget: GalleryViewerMoveTarget?
@@ -323,6 +328,7 @@ private struct GalleryViewerPane: View {
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     private var sharp: ExperimentalSharpCoordinator { .shared }
     private var nativeSpatialEnabled: Bool { spatialEnabled && !experimentalSharpViewerEnabled }
+    @State private var sharpComparisonKey: GallerySharpComparisonKey?
     @State private var actionError: String?
     @StateObject private var sharing = GalleryShareController()
     @State private var pendingDelete: GalleryViewerDeleteTarget?
@@ -337,6 +343,18 @@ private struct GalleryViewerPane: View {
     private var loadKey: GalleryViewerLoadKey {
         GalleryViewerLoadKey(assetID: session.currentItem?.localIdentifier,
             modified: session.currentItem?.modificationDate, spatial: nativeSpatialEnabled)
+    }
+
+    private var activeSharpComparisonKey: GallerySharpComparisonKey? {
+        guard experimentalSharpViewerEnabled,
+              let key = sharpComparisonKey,
+              key.presentationToken == sharp.presentationToken,
+              key.photoKey == session.currentItem?.cacheKey else { return nil }
+        return key
+    }
+
+    private var comparisonImageEntity: Entity? {
+        activeSharpComparisonKey == nil ? nil : media.sharpComparisonEntity
     }
 
     private var upcomingAssets: [GalleryMediaItem] {
@@ -394,7 +412,8 @@ private struct GalleryViewerPane: View {
                     .frame(width: width, height: geometry.size.height)
                     .background {
                         GalleryViewerBacking(aspectRatio: media.player == nil ? media.aspectRatio : nil,
-                            yawDegrees: backingYaw, pitchDegrees: backingPitch, showsMatte: media.imageEntity == nil)
+                            yawDegrees: backingYaw, pitchDegrees: backingPitch,
+                            showsMatte: comparisonImageEntity == nil && media.imageEntity == nil)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                     .contentShape(Rectangle())
@@ -445,15 +464,23 @@ private struct GalleryViewerPane: View {
                         Text(actionError).font(.caption).foregroundStyle(.red).lineLimit(2)
                     } else if let errorMessage = deleteQueue.errorMessage {
                         Text(errorMessage).font(.caption).foregroundStyle(.red).lineLimit(2)
+                    } else if activeSharpComparisonKey != nil, let message = media.sharpComparisonStatus {
+                        Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     } else if let message = media.status {
                         Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
+                    sharpControls
                 }
             }
         }
         .task(id: loadKey) {
             let requestedKey = loadKey
             loadedKey = nil
+            if !experimentalSharpViewerEnabled {
+                clearSharpComparison()
+                await sharp.cancelAndWait(owner: session.id)
+                guard !Task.isCancelled, requestedKey == loadKey else { return }
+            }
             media.setSpatialImagePrefetch(!experimentalSharpViewerEnabled)
             media.prefetch(items: prefetchAssets, excludingCurrent: session.currentItem,
                 preserving: session.currentItem)
@@ -464,7 +491,13 @@ private struct GalleryViewerPane: View {
             loadedKey = requestedKey
             refreshPrefetch()
         }
+        .task(id: activeSharpComparisonKey) {
+            guard let key = activeSharpComparisonKey, let item = session.currentItem,
+                  key.photoKey == item.cacheKey, !Task.isCancelled else { return }
+            await media.loadSharpComparison(for: item)
+        }
         .onDisappear {
+            clearSharpComparison()
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
             loadedKey = nil
             media.cancel()
@@ -489,15 +522,34 @@ private struct GalleryViewerPane: View {
                 vaultAlbumRetryIDs = []
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultWillLock)) { _ in
+            clearSharpComparison()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultDidHideItems)) { note in
+            let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
+            if let id = session.currentItem?.localIdentifier, ids.contains(id) {
+                clearSharpComparison()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
+            clearSharpComparison()
             sharing.tearDown()
         }
         .onChange(of: prefetchKeys) { _, _ in refreshPrefetch() }
         .onChange(of: experimentalSharpViewerEnabled) { _, enabled in
             media.setSpatialImagePrefetch(!enabled)
-            if !enabled { sharp.cancel(owner: session.id) }
+            if !enabled {
+                clearSharpComparison()
+                sharp.cancel(owner: session.id)
+            }
+        }
+        .onChange(of: sharp.presentationToken) { _, token in
+            if let key = sharpComparisonKey, key.presentationToken != token {
+                clearSharpComparison()
+            }
         }
         .onChange(of: session.currentItem?.cacheKey) { _, _ in
+            clearSharpComparison()
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
         }
         .onChange(of: session.currentItem?.localIdentifier) { _, newID in
@@ -693,10 +745,10 @@ private struct GalleryViewerPane: View {
                     onSurfaceAttached: media.videoSurfaceDidAttach,
                     onSurfaceDetached: media.videoSurfaceDidDetach)
             }
-        } else if let image = media.fallbackImage {
+        } else if comparisonImageEntity == nil, let image = media.fallbackImage {
             Image(uiImage: image).resizable().scaledToFit()
                 .frame(width: width, height: height)
-        } else if let entity = media.imageEntity {
+        } else if let entity = comparisonImageEntity ?? media.imageEntity {
             GalleryRealityImage(entity: entity, initialYawDegrees: Float(backingYaw),
                 initialPitchDegrees: Float(backingPitch))
         } else {
@@ -734,7 +786,7 @@ private struct GalleryViewerPane: View {
                     }
                     .accessibilityLabel("Show spatial scene")
                     .accessibilityIdentifier("gallery-viewer-spatial")
-                    .accessibilityValue("Original")
+                    .accessibilityValue(comparisonImageEntity == nil ? "Original" : "Apple Spatial Scene")
                     .contextMenu {
                         Button("Normal 2D Spatial Scene (SHARP)") { startSharp(.portal) }
                         Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive) }
@@ -750,13 +802,6 @@ private struct GalleryViewerPane: View {
                     .accessibilityValue(media.isShowingSpatial ? "Spatial Scene" : "Original")
                 }
             }
-            if experimentalSharpViewerEnabled, sharp.isOpen {
-                Button { sharp.close() } label: {
-                    GalleryViewerActionLabel(title: "Close 3D Scene", symbol: "xmark")
-                }
-                .accessibilityIdentifier("gallery-sharp-close")
-            }
-
             if session.currentItem?.mediaType == .video {
                 Button { loopVideos.toggle() } label: {
                     VStack(spacing: 2) {
@@ -844,9 +889,44 @@ private struct GalleryViewerPane: View {
         GalleryRecycleBin.isRecycleBinTitle(session.albumTitle)
     }
 
+    @ViewBuilder
+    private var sharpControls: some View {
+        if experimentalSharpViewerEnabled, let token = sharp.presentationToken,
+           let placement = sharp.controls(owner: session.id, photoKey: session.currentItem?.cacheKey) {
+            Divider()
+            GallerySharpControlBar(
+                placement: placement,
+                isComparing: activeSharpComparisonKey != nil,
+                compare: toggleSharpComparison,
+                close: {
+                    clearSharpComparison()
+                    sharp.close()
+                })
+                .id(token)
+        }
+    }
+
     private func startSharp(_ mode: SplatViewingMode) {
-        guard let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
-        sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace, dismiss: dismissImmersiveSpace)
+        guard sharp.canStart, let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
+        clearSharpComparison()
+        sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
+            dismiss: dismissImmersiveSpace, media: media)
+    }
+
+    private func toggleSharpComparison() {
+        if activeSharpComparisonKey != nil {
+            clearSharpComparison()
+        } else if let token = sharp.presentationToken,
+                  let item = session.currentItem, item.mediaType == .image, !vaultCovered,
+                  sharp.controls(owner: session.id, photoKey: item.cacheKey) != nil {
+            sharpComparisonKey = GallerySharpComparisonKey(presentationToken: token, photoKey: item.cacheKey)
+        }
+    }
+
+    private func clearSharpComparison() {
+        guard sharpComparisonKey != nil else { return }
+        sharpComparisonKey = nil
+        media.clearSharpComparison()
     }
 
     private var isVaultItem: Bool { session.currentItem?.vaultRecord != nil }
@@ -857,6 +937,160 @@ private struct GalleryViewerPane: View {
 
     private func performVaultPutBack(recordID: UUID) {
         deleteQueue.enqueueVaultPutBack(recordID: recordID, sessionID: session.id)
+    }
+}
+
+private struct GallerySharpControlBar: View {
+    let placement: SplatVisionControls
+    let isComparing: Bool
+    let compare: () -> Void
+    let close: () -> Void
+
+    @State private var scale: Float = 1
+    @State private var distance: Float = 0
+    @State private var showingScaleOptions = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                scaleControls
+                sceneControls
+            }
+            VStack(spacing: 4) {
+                scaleControls
+                sceneControls
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var scaleControls: some View {
+        HStack(spacing: 2) {
+            scaleStep("Decrease scale", symbol: "minus", amount: -0.25, atLimit: scale <= 0.25)
+            Button {
+                showingScaleOptions.toggle()
+            } label: {
+                Text(scaleTitle(scale))
+                    .font(.callout.monospacedDigit())
+                    .frame(minWidth: 54, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Scale")
+            .accessibilityValue(scaleTitle(scale))
+            .accessibilityIdentifier("gallery-sharp-scale")
+            .popover(isPresented: $showingScaleOptions) {
+                VStack(spacing: 12) {
+                    Slider(value: Binding(get: { scale }, set: setScale), in: 0.25...4) {
+                        Text("Scale")
+                    }
+                    .accessibilityValue(scaleTitle(scale))
+                    .frame(minHeight: 44)
+                    HStack(spacing: 4) {
+                        ForEach([Float(0.5), 1, 1.5, 2], id: \.self) { preset in
+                            Button(scaleTitle(preset)) { setScale(preset) }
+                        }
+                        Button("Reset") { resetPlacement() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+                .padding(16)
+                .frame(width: 380)
+                .galleryLightBackdrop(cornerRadius: 22)
+            }
+            scaleStep("Increase scale", symbol: "plus", amount: 0.25, atLimit: scale >= 4)
+        }
+    }
+
+    private var sceneControls: some View {
+        HStack(spacing: 4) {
+            Button {
+                adjustDistance(by: -0.25)
+            } label: {
+                GalleryViewerActionLabel(title: "Closer", symbol: "arrow.down.to.line")
+            }
+            .disabled(distance <= -0.25)
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier("gallery-sharp-closer")
+
+            Text(distanceTitle(distance))
+                .font(.callout.monospacedDigit())
+                .frame(minWidth: 56, minHeight: 44)
+                .accessibilityLabel("Distance offset")
+                .accessibilityValue(distanceTitle(distance))
+                .accessibilityIdentifier("gallery-sharp-distance")
+
+            Button {
+                adjustDistance(by: 0.25)
+            } label: {
+                GalleryViewerActionLabel(title: "Farther", symbol: "arrow.up.to.line")
+            }
+            .disabled(distance >= 3)
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier("gallery-sharp-farther")
+
+            Button {
+                placement.recenter(resetDistance: false)
+            } label: {
+                GalleryViewerActionLabel(title: "Recenter", symbol: "scope")
+            }
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier("gallery-sharp-recenter")
+
+            Button(action: compare) {
+                GalleryViewerActionLabel(title: isComparing ? "Show Original" : "Compare Apple",
+                    symbol: isComparing ? "photo" : "cube.transparent")
+            }
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier("gallery-sharp-compare")
+
+            Button(action: close) {
+                GalleryViewerActionLabel(title: "Close", symbol: "xmark")
+            }
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier("gallery-sharp-close")
+        }
+    }
+
+    private func scaleStep(_ title: String, symbol: String, amount: Float, atLimit: Bool) -> some View {
+        Button {
+            setScale(scale + amount)
+        } label: {
+            Image(systemName: symbol)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(atLimit)
+        .hoverEffect(.highlight)
+        .accessibilityLabel(title)
+    }
+
+    private func scaleTitle(_ value: Float) -> String {
+        "\(value.formatted(.number.precision(.fractionLength(1...2))))×"
+    }
+
+    private func distanceTitle(_ value: Float) -> String {
+        let rounded = (value * 100).rounded() / 100
+        let sign = rounded > 0 ? "+" : ""
+        return "\(sign)\(rounded.formatted(.number.precision(.fractionLength(1...2))))m"
+    }
+
+    private func setScale(_ value: Float) {
+        placement.scaleMultiplier = value
+        scale = placement.scaleMultiplier
+    }
+
+    private func adjustDistance(by amount: Float) {
+        placement.distanceOffsetMeters += amount
+        distance = placement.distanceOffsetMeters
+    }
+
+    private func resetPlacement() {
+        placement.reset()
+        scale = placement.scaleMultiplier
+        distance = placement.distanceOffsetMeters
     }
 }
 

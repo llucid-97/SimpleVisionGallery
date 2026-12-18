@@ -1,5 +1,6 @@
 #if os(visionOS)
 import Combine
+import CompositorServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -9,7 +10,6 @@ import Observation
 import SplatCore
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 enum ExperimentalSharpSpace {
     static let id = "gallery-experimental-sharp"
@@ -26,10 +26,21 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         case missing = "Missing"
     }
 
-    struct Presentation: Sendable {
-        let token: UUID
-        let url: URL
-        let mode: SplatViewingMode
+    private enum Scene {
+        case cloud(SharpGaussianCloud)
+        case erp(URL)
+    }
+
+    private enum PresentationState {
+        case opening(UUID)
+        case open(UUID)
+        case closing(UUID)
+
+        var token: UUID {
+            switch self {
+            case .opening(let token), .open(let token), .closing(let token): token
+            }
+        }
     }
 
     private struct Source: Hashable {
@@ -57,10 +68,12 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private struct Request {
         let owner: UUID
+        let photoKey: String
         let key: CacheKey
         let token: UUID
         let directory: URL
         let dismiss: DismissImmersiveSpaceAction
+        let media: GalleryViewerMedia
     }
 
     private static let cacheDirectory = FileManager.default.temporaryDirectory
@@ -73,15 +86,37 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var usageOrder: [CacheKey] = []
     private var subscriptions: Set<AnyCancellable> = []
     private var request: Request?
+    private var pendingRequest: Request?
     private var work: Task<Void, Never>?
-    private var closing = false
-    private(set) var presentation: Presentation?
-    private(set) var isOpen = false
+    private var state: PresentationState?
+    private var pendingScene: Scene?
+    private var controls: SplatVisionControls?
+    private var session: SplatVisionSession?
+    private var openingTask: Task<Bool, Never>?
+    private var dismissalTask: Task<Void, Never>?
     private(set) var status: String?
     private(set) var error: String?
     private(set) var statusOwner: UUID?
 
-    var canStart: Bool { work == nil && presentation == nil && !closing }
+    var canStart: Bool { work == nil }
+
+    var rendererToken: UUID? {
+        switch state {
+        case .opening(let token), .open(let token): token
+        case .closing, nil: nil
+        }
+    }
+
+    var presentationToken: UUID? {
+        guard case .open(let token) = state else { return nil }
+        return token
+    }
+
+    func controls(owner: UUID, photoKey: String?) -> SplatVisionControls? {
+        guard presentationToken != nil, let request, request.owner == owner,
+              request.photoKey == photoKey else { return nil }
+        return controls
+    }
 
     static var modelLocation: ModelLocation { findModel().location }
 
@@ -138,6 +173,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var sources: Set<Source> {
         var sources = Set(cache.keys.map(\.source))
         if let request { sources.insert(request.key.source) }
+        if let pendingRequest { sources.insert(pendingRequest.key.source) }
         return sources
     }
 
@@ -156,6 +192,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func invalidate(where matches: (Source) -> Bool) {
+        if let pendingRequest, matches(pendingRequest.key.source) {
+            cancel(owner: pendingRequest.owner)
+        }
         if let request, matches(request.key.source) {
             cancel(owner: request.owner)
             revokeWorkspace(request.directory)
@@ -180,7 +219,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     func start(item: GalleryMediaItem, owner: UUID, mode: SplatViewingMode,
-               open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction) {
+               open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction, media: GalleryViewerMedia) {
         guard canStart else { return }
         statusOwner = owner
         error = nil
@@ -191,66 +230,32 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let key = CacheKey(source: Source(item), mode: mode)
         let token = UUID()
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
-        let next = Request(owner: owner, key: key, token: token, directory: directory, dismiss: dismiss)
-        request = next
+        let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
+                           directory: directory, dismiss: dismiss, media: media)
+        let previousDismissal = beginDismissal()
+        pendingRequest = next
         status = "Preparing SHARP scene…"
         work = Task {
             defer {
                 work = nil
-                if presentation?.token != token && request?.token == token { request = nil }
-                if cache[key]?.directory != directory { try? FileManager.default.removeItem(at: directory) }
+                pendingRequest = nil
                 status = nil
+                if state?.token != token { finishRequest(next) }
+                if cache[key]?.directory != directory { try? FileManager.default.removeItem(at: directory) }
             }
             do {
-                try verifyAccess(to: key.source)
-                let sceneURL: URL
-                if let cached = cache[key], FileManager.default.fileExists(atPath: cached.ply.path),
-                   FileManager.default.fileExists(atPath: cached.ply.deletingPathExtension().appendingPathExtension("camera.json").path) {
-                    touch(key)
-                    sceneURL = cached.ply
-                } else {
-                    evict(key)
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                        attributes: [.protectionKey: FileProtectionType.complete])
-                    status = "Reading photo…"
-                    let data = try await GalleryVaultMediaRequest.imageData(item)
-                    try Task.checkCancellation()
-                    let progress: @Sendable (String) -> Void = { message in
-                        Task { @MainActor in
-                            let coordinator = Self.shared
-                            guard coordinator.request?.token == token, coordinator.status != nil,
-                                  coordinator.presentation == nil, coordinator.statusOwner == owner else { return }
-                            coordinator.status = message
-                        }
-                    }
-                    sceneURL = try await Self.generate(data: data, mode: mode, model: model, directory: directory,
-                                                       converter: converter, progress: progress)
-                    try Task.checkCancellation()
-                    try verifyAccess(to: key.source)
-                    try remember(sceneURL, directory: directory, for: key)
-                }
+                await previousDismissal?.value
                 try Task.checkCancellation()
-                status = "Opening 3D scene…"
-                presentation = Presentation(token: token, url: sceneURL, mode: mode)
-                switch await open(id: ExperimentalSharpSpace.id) {
-                case .opened:
-                    guard presentation?.token == token else {
-                        await next.dismiss()
-                        return
-                    }
-                    isOpen = true
-                    if Task.isCancelled || error != nil {
-                        await dismissPresentation(next)
-                    }
-                case .userCancelled:
-                    presentation = nil
-                case .error:
-                    presentation = nil
-                    if !Task.isCancelled { error = "Couldn’t open the SHARP scene." }
-                @unknown default:
-                    presentation = nil
-                    if !Task.isCancelled { error = "Couldn’t open the SHARP scene." }
-                }
+                try verifyAccess(to: key.source)
+                request = next
+                pendingRequest = nil
+                await media.beginSharpMemoryAdmission(for: item)
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                try await prepareScene(item: item, request: next, model: model)
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                await openPresentation(token: token, open: open)
             } catch is CancellationError {
                 // Navigation and privacy changes cancel the current request.
             } catch {
@@ -259,10 +264,78 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
     }
 
+    private func prepareScene(item: GalleryMediaItem, request: Request, model: URL) async throws {
+        let key = request.key
+        if let cached = cache[key], FileManager.default.fileExists(atPath: cached.ply.path),
+           FileManager.default.fileExists(atPath: cached.ply.deletingPathExtension().appendingPathExtension("camera.json").path) {
+            touch(key)
+            pendingScene = .erp(cached.ply)
+            return
+        }
+        evict(key)
+        let progress: @Sendable (String) -> Void = { message in
+            Task { @MainActor in
+                let coordinator = Self.shared
+                guard coordinator.request?.token == request.token, coordinator.status != nil,
+                      coordinator.state == nil else { return }
+                coordinator.status = message
+            }
+        }
+        status = "Reading photo…"
+        switch key.mode {
+        case .portal:
+            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+            try Task.checkCancellation()
+            pendingScene = .cloud(try await converter.convertToCloud(
+                cgImage: input.image, focalLengthPx: input.focalLengthPx, sourceImage: "photo",
+                modelURL: model, keepModelLoaded: false, progress: progress
+            ))
+        case .immersive:
+            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+            try Task.checkCancellation()
+            try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.complete])
+            let url = try await Self.generateERP(image: input.image, model: model, directory: request.directory,
+                                                converter: converter, progress: progress)
+            try Task.checkCancellation()
+            try verifyAccess(to: key.source)
+            try remember(url, directory: request.directory, for: key)
+            pendingScene = .erp(url)
+        }
+    }
+
+    private func openPresentation(token: UUID, open: OpenImmersiveSpaceAction) async {
+        status = "Opening 3D scene…"
+        controls = SplatVisionControls()
+        state = .opening(token)
+        let opening = Task {
+            switch await open(id: ExperimentalSharpSpace.id) {
+            case .opened:
+                return true
+            case .userCancelled:
+                return false
+            case .error:
+                if !Task.isCancelled, rendererToken == token { error = "Couldn’t open the SHARP scene." }
+                return false
+            @unknown default:
+                if rendererToken == token { error = "Couldn’t open the SHARP scene." }
+                return false
+            }
+        }
+        openingTask = opening
+        let opened = await opening.value
+        if case .opening(token) = state {
+            if opened && !Task.isCancelled {
+                state = .open(token)
+                openingTask = nil
+            } else {
+                await beginDismissal()?.value
+            }
+        }
+    }
+
     func close() {
-        guard let request, isOpen, !closing else { return }
-        closing = true
-        Task { await dismissPresentation(request) }
+        _ = beginDismissal()
     }
 
     func cancel(owner: UUID) {
@@ -270,34 +343,78 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             statusOwner = nil
             status = nil
             error = nil
+            work?.cancel()
         }
-        guard request?.owner == owner else { return }
-        work?.cancel()
+        if request?.owner == owner { close() }
+    }
+
+    func cancelAndWait(owner: UUID) async {
+        let activeWork = (statusOwner == owner || request?.owner == owner) ? work : nil
+        cancel(owner: owner)
+        await activeWork?.value
+        if request?.owner == owner { await beginDismissal()?.value }
+    }
+
+    private func beginDismissal() -> Task<Void, Never>? {
+        if let dismissalTask { return dismissalTask }
+        guard let request, state?.token == request.token else { return nil }
+        state = .closing(request.token)
+        pendingScene = nil
+        request.media.clearSharpComparison()
+        let opening = openingTask
+        let rendering = session
+        rendering?.stop()
+        let dismissal = Task {
+            // During opening, only this task handles the eventual result and dismissal.
+            let opened = await opening?.value ?? true
+            if opened { await request.dismiss() }
+            await rendering?.stopped()
+            await request.media.waitForSharpComparison()
+            session = nil
+            openingTask = nil
+            state = nil
+            controls = nil
+            finishRequest(request)
+            dismissalTask = nil
+        }
+        dismissalTask = dismissal
+        return dismissal
+    }
+
+    private func finishRequest(_ finished: Request) {
+        guard request?.token == finished.token else { return }
+        pendingScene = nil
+        finished.media.endSharpMemoryAdmission()
+        request = nil
+    }
+
+    func startRenderer(_ layer: LayerRenderer, token: UUID) {
+        guard rendererToken == token, let scene = pendingScene, let controls else { return }
+        // Transfer ownership. SplatCore keeps the cloud through upload and releases it afterward.
+        pendingScene = nil
+        let onError: @Sendable (String) -> Void = { message in
+            Task { @MainActor in Self.shared.rendererFailed(token: token, message: message) }
+        }
+        let onStopped: @Sendable () -> Void = {
+            Task { @MainActor in
+                let coordinator = Self.shared
+                if coordinator.rendererToken == token { coordinator.close() }
+            }
+        }
+        switch scene {
+        case .cloud(let cloud):
+            session = SplatVisionRenderer.start(layer, cloud: cloud, viewingModeOverride: .portal,
+                controls: controls, maxSplats: nil, onError: onError, onStopped: onStopped)
+        case .erp(let url):
+            session = SplatVisionRenderer.start(layer, sceneURL: url, viewingModeOverride: .immersive,
+                controls: controls, maxSplats: nil, onError: onError, onStopped: onStopped)
+        }
+    }
+
+    private func rendererFailed(token: UUID, message: String) {
+        guard rendererToken == token else { return }
+        if statusOwner == request?.owner { error = message }
         close()
-    }
-
-    private func dismissPresentation(_ request: Request) async {
-        closing = true
-        await request.dismiss()
-        clearPresentation(token: request.token)
-        closing = false
-    }
-
-    func rendererFailed(token: UUID, message: String) {
-        guard presentation?.token == token else { return }
-        if statusOwner != nil { error = message }
-        close()
-    }
-
-    func rendererStopped(token: UUID) {
-        clearPresentation(token: token)
-    }
-
-    private func clearPresentation(token: UUID) {
-        guard presentation?.token == token else { return }
-        presentation = nil
-        isOpen = false
-        if work == nil { request = nil }
     }
 
     private func verifyAccess(to source: Source) throws {
@@ -349,60 +466,68 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     @concurrent
-    nonisolated private static func generate(data: Data, mode: SplatViewingMode, model: URL, directory: URL,
-                                 converter: SharpImageConverter, progress: @escaping @Sendable (String) -> Void) async throws -> URL {
-        try Task.checkCancellation()
-        let files = FileManager.default
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw GenerationError.invalidImage }
-
-        switch mode {
-        case .portal:
-            let suffix = CGImageSourceGetType(source).flatMap { UTType($0 as String)?.preferredFilenameExtension }
-            let input = directory.appendingPathComponent("photo").appendingPathExtension(suffix ?? "image")
-            try data.write(to: input, options: [.atomic, .completeFileProtection])
-            defer { try? files.removeItem(at: input) }
-            try Task.checkCancellation()
-
-            // At the pinned revision this overload unloads the model after prediction.
-            let result = try await converter.convert(imageURL: input, modelURL: model, outputDirectory: directory,
-                                                       progress: { message in
-                if message == "Generating splats" { try? FileManager.default.removeItem(at: input) }
-                progress(message)
-            }, keepModelLoaded: false)
-            try files.removeItem(at: result.metricsURL)
-            return result.sceneURL
-
-        case .immersive:
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-            guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
-                  let height = properties?[kCGImagePropertyPixelHeight] as? Int,
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: max(width, height)
-                  ] as CFDictionary) else { throw GenerationError.invalidImage }
-
-            let ply = directory.appendingPathComponent("scene.ply")
-            var crop = 0
-            let result = try await ERP180Pipeline.generate(
-                erp: image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
-                model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
-                maxSplats: 2_000_000, inferenceDidFinish: {
-                    // Pipeline awaits this from a defer, before scale solving or PLY export.
-                    await converter.unloadModel()
-                    progress("Merging 180° scene…")
-                }
-            ) { image, focalLength in
-                crop += 1
-                progress("Generating crop \(crop) of 7…")
-                let cloud = try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
-                    sourceImage: "photo", modelURL: model, keepModelLoaded: true)
-                try Task.checkCancellation()
-                return try localGaussians(from: cloud)
+    nonisolated private static func decode(data: Data) async throws -> (image: CGImage, focalLengthPx: Float) {
+        try autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                throw GenerationError.invalidImage
             }
-            try files.removeItem(at: result.manifestURL)
-            return result.plyURL
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let fullEdge = max(pixelWidth, pixelHeight)
+
+            let image: CGImage
+            if fullEdge > 0, let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: fullEdge
+            ] as CFDictionary) {
+                image = oriented
+            } else if let direct = CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary) {
+                image = direct
+            } else {
+                throw GenerationError.invalidImage
+            }
+
+            let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            let focal35 = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue
+            let focal = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
+            let cameraFocal = focal.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 30
+            // Match SharpImageInput's 35 mm equivalent rule, in the decoded image's pixels.
+            let equivalent = focal35.flatMap { $0.isFinite && $0 >= 1 ? $0 : nil }
+                ?? (cameraFocal < 10 ? cameraFocal * 8.4 : cameraFocal)
+            let focalPixels = equivalent * hypot(Double(image.width), Double(image.height)) / hypot(36, 24)
+            return (image, Float(focalPixels))
         }
+    }
+
+    @concurrent
+    nonisolated private static func generateERP(image: CGImage, model: URL, directory: URL,
+                                              converter: SharpImageConverter,
+                                              progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+        try Task.checkCancellation()
+        let ply = directory.appendingPathComponent("scene.ply")
+        var crop = 0
+        let result = try await ERP180Pipeline.generate(
+            erp: image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
+            model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
+            maxSplats: nil, inferenceDidFinish: {
+                await converter.unloadModel()
+                progress("Merging 180° scene…")
+            }
+        ) { image, focalLength in
+            crop += 1
+            progress("Generating crop \(crop) of 7…")
+            let cloud = try await converter.convertToCloud(cgImage: image, focalLengthPx: focalLength,
+                sourceImage: "photo", modelURL: model, keepModelLoaded: true)
+            try Task.checkCancellation()
+            return try localGaussians(from: cloud)
+        }
+        try FileManager.default.removeItem(at: result.manifestURL)
+        return result.plyURL
     }
 
     nonisolated private static func localGaussians(from cloud: SharpGaussianCloud) throws -> [ERP180LocalGaussian] {

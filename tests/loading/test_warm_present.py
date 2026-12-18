@@ -15,7 +15,11 @@ load=block('    func load(item asset:')
 code='''
 import Foundation
 struct GalleryMediaItem { let localIdentifier:String; let mediaType:Kind; let vaultRecord:Bool?; enum Kind { case video,image } }
-struct GalleryPreparedImage { let attemptedSpatial:Bool; let marker:String }
+struct GalleryPreparedImage {
+ let attemptedSpatial:Bool; let marker:String
+ var spatialMode:Mode { attemptedSpatial ? .spatial : .mono }
+ enum Mode { case mono, spatial }
+}
 final class GalleryPreparedVideo { let isSpatialVideo:Bool; let aspectRatio:Double?; init(_ spatial:Bool,_ ratio:Double?){isSpatialVideo=spatial;aspectRatio=ratio} }
 enum GalleryPrefetchedMedia { case image(GalleryPreparedImage),video(GalleryPreparedVideo) }
 enum GalleryMediaError:Error { case missingMedia }
@@ -40,6 +44,7 @@ enum GalleryMediaRequest { static func value<T>(of task:Task<T,Error>) async thr
  var prefetchTask:Task<GalleryPrefetchedMedia,Error>?,activeLoad:Task<Void,Never>?
  var aspectRatio:Double?
  var generation=UUID(),isLoading=false;var imageMarker:String?,videoMetadata:(Bool,Double?)?,wasCanceled=false
+ var requiresSharpOriginal=false
  func cancelCurrent(releaseImage:Bool) {generation=UUID();activeLoad?.cancel();activeLoad=nil;if releaseImage {prepared=nil;preparedKey=nil}}
  func cancelPrefetchWork(){};func startPrefetchIfNeeded(){};func cancel(){wasCanceled=true}
  func presentImage(_ image:GalleryPreparedImage,key:String,spatialEnabled:Bool) {prepared=image;preparedKey=key;imageMarker=image.marker}

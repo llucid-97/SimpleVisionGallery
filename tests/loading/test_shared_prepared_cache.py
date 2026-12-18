@@ -35,6 +35,7 @@ final class FakeTask {func cancel(){}}
  var entries:[String:Entry]=[:],pending:[String:Pending]=[:],pendingVideos:[String:Pending]=[:]
  var completedVideos:[String:WeakVideo]=[:],retainedPrefetch:[String:Retained]=[:]
  var demands:[UUID:[String]]=[:],hiddenSourceGenerations:[String:UUID]=[:]
+ var isPrefetchPausedForSharp=false
  var clock:UInt64=0,vaultGeneration=UUID(),photosGeneration=UUID();var vaultVideoReservation:(key:String,id:UUID)?
  var videoPrerollReservation:(key:String,id:UUID)?
  static func key(for asset:GalleryMediaItem)->String {asset.localIdentifier}
@@ -46,6 +47,9 @@ final class FakeTask {func cancel(){}}
   let photo=GalleryMediaItem(localIdentifier:"photo",vaultRecord:nil),vault=GalleryMediaItem(localIdentifier:"vault:test",vaultRecord:true)
   entries["photo:scene"]=Entry(image:GalleryPreparedImage(marker:"scene"),access:0)
   precondition(preparedImage(for:photo,spatial:false)?.marker=="scene" && entries["photo:scene"]!.access>0)
+  isPrefetchPausedForSharp=true
+  precondition(preparedImage(for:photo,spatial:false)==nil,"SHARP Original must never borrow a native scene")
+  isPrefetchPausedForSharp=false
   entries["vault:test:scene"]=Entry(image:GalleryPreparedImage(marker:"private"),access:0)
   GalleryVaultStorage.shared.isUnlocked=false
   precondition(preparedImage(for:vault,spatial:true)==nil,"locked private image must not escape")

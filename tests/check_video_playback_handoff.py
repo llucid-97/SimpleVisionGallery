@@ -115,6 +115,7 @@ typealias GallerySceneCache = FakeCache
     var generation = UUID()
     func prefetch(items _: [String], excludingCurrent _: String? = nil, preserving _: String? = nil) {}
     func cancelPrefetchWork() { prefetchCoordinator?.cancel(); prefetchCoordinator = nil; prefetchTask?.cancel(); prefetchTask = nil }
+    func clearSharpComparison() {}
     METHODS
     func cancelForTest() { cancelCurrent(releaseImage: true) }
 }

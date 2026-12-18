@@ -35,10 +35,12 @@ enum GalleryPrefetchedMedia { case video(GalleryPreparedVideo) }
 enum GalleryMediaRequest { static func value<T>(of t:Task<T,Error>) async throws -> T { try await t.value } }
 @MainActor final class Probe {
  struct Retained { var media: GalleryPrefetchedMedia; var access: UInt64; var owners: Set<UUID> }
- struct PendingVideo { var task: Task<GalleryPreparedVideo,Error>; var consumers: Set<UUID>; var foreground: Bool }
+ struct PendingVideo { var id = UUID(); var task: Task<GalleryPreparedVideo,Error>; var consumers: Set<UUID>; var foreground: Bool }
  static let prefetchVideoSlotDidChange=Notification.Name("videoSlotChanged")
  var vaultVideoReservation: (key:String,id:UUID)?
  var pendingVideos: [String:PendingVideo] = [:]
+ var speculativeVideos: [UUID: Task<GalleryPreparedVideo,Error>] = [:]
+ var isPrefetchPausedForSharp=false
  var retainedPrefetch: [String:Retained] = [:]
  var clock: UInt64 = 0
  var vaultGeneration=UUID(), photosGeneration=UUID()
