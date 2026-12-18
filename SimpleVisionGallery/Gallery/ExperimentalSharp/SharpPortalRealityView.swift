@@ -10,8 +10,8 @@ struct SharpPortalRealityView: View {
     private var asset: PortalLayerAsset { portal.asset }
     var initialYawDegrees: Float = 0
     var initialPitchDegrees: Float = 0
-    let beforeUpload: () async throws -> Void
-    let onReady: () -> Void
+    let beforeUpload: () throws -> Void
+    let onFinish: (ExperimentalSharpDiagnostics.Result, Double) -> Void
     var onFailure: ((String) -> Void)?
 
     @State private var root: Entity?
@@ -22,11 +22,19 @@ struct SharpPortalRealityView: View {
             RealityView { content in
                 let generation = UUID()
                 buildGeneration = generation
-                defer { onReady() }
+                var result = ExperimentalSharpDiagnostics.Result.cancelled
+                var uploadMs = 0.0
+                var failure: String?
+                defer {
+                    if buildGeneration == generation {
+                        onFinish(result, uploadMs)
+                        if let failure { onFailure?(failure) }
+                    }
+                }
                 do {
-                    try await beforeUpload()
+                    try beforeUpload()
                     guard buildGeneration == generation else { return }
-                    let sceneRoot = try await makeScene()
+                    let sceneRoot = try await makeScene { uploadMs = $0 }
                     guard !Task.isCancelled, buildGeneration == generation else {
                         sceneRoot.removeFromParent()
                         return
@@ -34,18 +42,16 @@ struct SharpPortalRealityView: View {
                     root = sceneRoot
                     content.add(sceneRoot)
                     fit(sceneRoot, content: content, geometry: geometry)
-                    ExperimentalSharpDiagnostics.record("portal_ready")
+                    result = .success
                 } catch {
                     guard !Task.isCancelled, buildGeneration == generation else { return }
-                    let description = (error as? PortalViewError)?.errorDescription
-                        ?? "scene construction failed code=\((error as NSError).code)"
-                    ExperimentalSharpDiagnostics.record("portal_error \(description)")
-                    onFailure?(error.localizedDescription)
+                    guard !(error is CancellationError) else { return }
+                    result = .failed
+                    failure = error.localizedDescription
                 }
             } update: { content in
                 if let root {
                     fit(root, content: content, geometry: geometry)
-                    applyOrientation(to: root)
                 }
             }
             .onChange(of: initialYawDegrees) { _, _ in
@@ -62,17 +68,16 @@ struct SharpPortalRealityView: View {
             buildGeneration = UUID()
             root?.removeFromParent()
             root = nil
-            onReady()
+            onFinish(.cancelled, 0)
         }
     }
 
     @MainActor
-    private func makeScene() async throws -> Entity {
+    private func makeScene(onUpload: (Double) -> Void) async throws -> Entity {
         try Task.checkCancellation()
         guard !asset.tiles.isEmpty else { throw PortalViewError.emptyScene }
         let device = asset.colorAtlas.device
-        guard asset.colorAtlas.pixelFormat == .rgba16Float,
-              let commandQueue = device.makeCommandQueue() else {
+        guard let commandQueue = device.makeCommandQueue() else {
             throw PortalViewError.unsupportedAtlas
         }
         let root = Entity()
@@ -106,7 +111,7 @@ struct SharpPortalRealityView: View {
         samplerDesc.maxAnisotropy = 1
         samplerDesc.sAddressMode = .clampToEdge
         samplerDesc.tAddressMode = .clampToEdge
-        let depths = Array(Set(asset.tiles.map(\.centerDepthMeters))).sorted(by: >)
+        let tilesByDepth = Dictionary(grouping: asset.tiles, by: \.centerDepthMeters)
         let minCornerZ = asset.tiles.lazy.map { tile in
             min(tile.bottomLeftMeters.z, tile.bottomRightMeters.z, tile.topRightMeters.z, tile.topLeftMeters.z)
         }.min()
@@ -116,10 +121,15 @@ struct SharpPortalRealityView: View {
             world.addChild(backdrop)
         }
         try Task.checkCancellation()
-        let (colorTexture, usedMipLevels) = try await makeStraightAlphaTexture(
-            from: asset.colorAtlas, pageStride: asset.atlasPageStride, requestedMipLevels: mipLevels,
-            device: device, commandQueue: commandQueue, feather: !world.children.isEmpty
-        )
+        let (colorTexture, usedMipLevels): (TextureResource, Int)
+        do {
+            let start = ContinuousClock.now
+            defer { onUpload(ExperimentalSharpDiagnostics.elapsed(since: start)) }
+            (colorTexture, usedMipLevels) = try await makeStraightAlphaTexture(
+                from: asset.colorAtlas, pageStride: asset.atlasPageStride, requestedMipLevels: mipLevels,
+                device: device, commandQueue: commandQueue, feather: !world.children.isEmpty
+            )
+        }
         try Task.checkCancellation()
         var material = UnlitMaterial()
         samplerDesc.mipFilter = usedMipLevels > 1 ? .linear : .notMipmapped
@@ -130,10 +140,9 @@ struct SharpPortalRealityView: View {
         material.readsDepth = false
         material.writesDepth = false
 
-        for (order, depth) in depths.enumerated() {
+        for (order, layerTiles) in tilesByDepth.sorted(by: { $0.key > $1.key }).enumerated() {
             try Task.checkCancellation()
-            let tiles = asset.tiles.filter { $0.centerDepthMeters == depth }
-            guard !tiles.isEmpty else { continue }
+            let tiles = layerTiles.value
             let mesh = try makeTileMesh(tiles, apertureCenter: portalCenter)
             let layer = ModelEntity(mesh: mesh, materials: [material])
             layer.components.set(ModelSortGroupComponent(group: sortGroup, order: Int32(order + 1)))
@@ -241,6 +250,31 @@ struct SharpPortalRealityView: View {
         entity.position = SIMD3(bounds.center.x, bounds.center.y, 0)
     }
 
+    // MainActor serializes access. Leave the compilation running when an
+    // individual RealityView disappears so the replacement can reuse it.
+    // This cache is scoped to the single alphaConversionShader library below.
+    @MainActor private static var alphaPipelines: [UInt64: Task<any MTLComputePipelineState, Error>] = [:]
+
+    @MainActor
+    private static func alphaPipeline(for device: any MTLDevice) async throws -> any MTLComputePipelineState {
+        let key = device.registryID
+        if let pending = alphaPipelines[key] { return try await pending.value }
+        let compile = Task {
+            let library = try await device.makeLibrary(source: alphaConversionShader, options: nil)
+            guard let function = library.makeFunction(name: "unpremultiplyAtlas") else {
+                throw PortalViewError.shaderUnavailable
+            }
+            return try await device.makeComputePipelineState(function: function)
+        }
+        alphaPipelines[key] = compile
+        do {
+            return try await compile.value
+        } catch {
+            alphaPipelines[key] = nil
+            throw error
+        }
+    }
+
     /// RealityKit's UnlitMaterial transparent blend uses straight-alpha source
     /// color. Convert directly into RealityKit’s replacement texture when writable.
     @MainActor
@@ -252,14 +286,22 @@ struct SharpPortalRealityView: View {
         let width = source.width
         let height = source.height
         guard requestedMipLevels > 0 else { throw PortalViewError.unsupportedAtlas }
-        let library = try await device.makeLibrary(source: Self.alphaConversionShader, options: nil)
-        guard let function = library.makeFunction(name: "unpremultiplyAtlas") else {
-            throw PortalViewError.shaderUnavailable
+        let outputFormat: MTLPixelFormat
+        switch source.pixelFormat {
+        case .rgba16Float, .rgba8Unorm:
+            outputFormat = source.pixelFormat
+        case .rgba8Unorm_srgb:
+            // Metal converts sRGB reads to linear values. Store straight alpha
+            // in a linear writable texture, since sRGB cannot be shader-written.
+            outputFormat = .rgba8Unorm
+        default:
+            throw PortalViewError.unsupportedAtlas
         }
-        let pipeline = try await device.makeComputePipelineState(function: function)
+        let pipeline = try await Self.alphaPipeline(for: device)
+        try Task.checkCancellation()
         var descriptor = LowLevelTexture.Descriptor(
             textureType: .type2D,
-            pixelFormat: source.pixelFormat,
+            pixelFormat: outputFormat,
             width: width,
             height: height,
             depth: 1,
@@ -298,14 +340,14 @@ struct SharpPortalRealityView: View {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { throw PortalViewError.commandBuffer }
         let destination = lowLevelTexture.replace(using: commandBuffer)
         let actualMipLevels = min(requestedMipLevels, destination.mipmapLevelCount)
-        guard actualMipLevels > 0, destination.pixelFormat == source.pixelFormat,
+        guard actualMipLevels > 0, destination.pixelFormat == outputFormat,
               destination.width == width, destination.height == height else {
             throw PortalViewError.unsupportedAtlas
         }
 
         func views(of texture: any MTLTexture) -> [any MTLTexture] {
             (0..<actualMipLevels).compactMap { level in
-                texture.makeTextureView(pixelFormat: source.pixelFormat, textureType: .type2D,
+                texture.makeTextureView(pixelFormat: texture.pixelFormat, textureType: .type2D,
                                         levels: level..<(level + 1), slices: 0..<1)
             }
         }
@@ -313,13 +355,10 @@ struct SharpPortalRealityView: View {
         guard inputs.count == actualMipLevels else { throw PortalViewError.textureAllocation }
         var outputs = destination.usage.contains(.shaderWrite) ? views(of: destination) : []
         let directWrite = outputs.count == actualMipLevels
-        ExperimentalSharpDiagnostics.record(
-            "portal_upload requestedMips=\(requestedMipLevels) actualDestMips=\(destination.mipmapLevelCount) directWrite=\(directWrite)"
-        )
         var intermediate: (any MTLTexture)?
         if !directWrite {
             let fallback = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: source.pixelFormat, width: width, height: height, mipmapped: false
+                pixelFormat: outputFormat, width: width, height: height, mipmapped: false
             )
             fallback.mipmapLevelCount = actualMipLevels
             fallback.usage = [.shaderRead, .shaderWrite]
