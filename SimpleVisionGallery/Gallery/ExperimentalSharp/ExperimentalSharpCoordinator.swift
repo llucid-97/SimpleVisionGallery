@@ -5,6 +5,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Metal
 import Observation
 @preconcurrency import Photos
 import SplatCore
@@ -106,11 +107,33 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private var session: SplatVisionSession?
     private var openingTask: Task<Bool, Never>?
     private var dismissalTask: Task<Void, Never>?
+    private var inlinePortalAsset: PortalLayerAsset?
+    private var inlinePortalOwner: UUID?
+    private var inlinePortalPhotoKey: String?
+    private var inlinePortalSource: Source?
+    private var inlinePortalToken: UUID?
+    private var inlinePortalWork: Task<Void, Never>?
+    private var inlinePortalDraining = false
+    private var inlinePortalCleanup: Task<Void, Never>?
+    private var inlinePortalCleanupToken: UUID?
+    private weak var inlinePortalMedia: GalleryViewerMedia?
     private(set) var status: String?
     private(set) var error: String?
     private(set) var statusOwner: UUID?
 
-    var canStart: Bool { work == nil }
+    var canStart: Bool {
+        work == nil && inlinePortalWork == nil && inlinePortalCleanup == nil &&
+            !inlinePortalDraining && inlinePortalAsset == nil
+    }
+
+    func portalAsset(owner: UUID, photoKey: String?) -> PortalLayerAsset? {
+        guard inlinePortalOwner == owner, inlinePortalPhotoKey == photoKey else { return nil }
+        return inlinePortalAsset
+    }
+
+    func isBuildingInlinePortal(owner: UUID) -> Bool {
+        inlinePortalOwner == owner && inlinePortalWork != nil
+    }
 
     var rendererToken: UUID? {
         switch state {
@@ -194,6 +217,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         sources.formUnion(cloudCache.keys.map(\.source))
         sources.formUnion(prefetchDemand.values.flatMap { $0.map(Source.init) })
         if let prefetchingKey { sources.insert(prefetchingKey.source) }
+        if let inlinePortalSource { sources.insert(inlinePortalSource) }
         if let request { sources.insert(request.key.source) }
         if let pendingRequest { sources.insert(pendingRequest.key.source) }
         return sources
@@ -252,6 +276,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         cloudUsageOrder.removeAll()
         cloudCacheGeneration += 1
         stopPrefetch()
+        clearInlinePortal()
     }
 
     private func stopPrefetch() {
@@ -261,7 +286,8 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private func reconcilePrefetch() {
         // During foreground work the worker may be draining a promoted pass.
-        guard work == nil, state == nil else { return }
+        guard work == nil, state == nil, inlinePortalWork == nil, inlinePortalCleanup == nil,
+              !inlinePortalDraining, inlinePortalAsset == nil else { return }
         let window = prefetchWindow
         let keys = Set(window.map(\.key))
         failedPrefetches.formIntersection(keys)
@@ -327,6 +353,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             prefetchDemand[owner]?.removeAll { matches(Source($0)) }
         }
         if let prefetchingKey, matches(prefetchingKey.source) { stopPrefetch() }
+        if let inlinePortalSource, matches(inlinePortalSource), let owner = inlinePortalOwner {
+            closeInlinePortal(owner: owner)
+        }
         for key in cloudUsageOrder.filter({ matches($0.source) }) { evictCloud(key) }
         failedPrefetches = failedPrefetches.filter { !matches($0.source) }
         if let pendingRequest, matches(pendingRequest.key.source) {
@@ -338,6 +367,136 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
         for key in usageOrder.filter({ matches($0.source) }) { evict(key) }
         reconcilePrefetch()
+    }
+
+    /// Builds and retains the baked portal snapshot for the owning viewer pane.
+    /// The predictor is unloaded before the GPU export starts.
+    func startInlinePortal(item: GalleryMediaItem, owner: UUID, media: GalleryViewerMedia) {
+        guard canStart, item.mediaType == .image else { return }
+        guard let model = Self.findModel().url else {
+            statusOwner = owner
+            error = "Sharp.mlmodelc is missing. Add it to the app bundle or Documents."
+            return
+        }
+        let key = CacheKey(source: Source(item), mode: .portal)
+        let token = UUID()
+        let generation = cloudCacheGeneration
+        let drain = prefetchTask
+        let promoted = cloudCache[key] == nil && prefetchingKey == key && prefetchingTask?.isCancelled == false
+            ? prefetchingTask : nil
+        if promoted == nil { stopPrefetch() } else { prefetchTask?.cancel() }
+        inlinePortalOwner = owner
+        inlinePortalPhotoKey = item.cacheKey
+        inlinePortalSource = key.source
+        inlinePortalToken = token
+        inlinePortalMedia = media
+        statusOwner = owner
+        status = "Preparing SHARP portal…"
+        error = nil
+        let previousDismissal = beginDismissal()
+        inlinePortalWork = Task {
+            defer {
+                if inlinePortalToken == token {
+                    inlinePortalWork = nil
+                    status = nil
+                    if error == nil { statusOwner = nil }
+                    reconcilePrefetch()
+                }
+            }
+            do {
+                await previousDismissal?.value
+                await drain?.value
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                await media.beginSharpMemoryAdmission(for: item)
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                let cloud: SharpGaussianCloud
+                if let cached = cloudCache[key] {
+                    touchCloud(key)
+                    cloud = cached
+                } else {
+                    cloud = try await portalCloud(item: item, source: key.source, model: model,
+                        promoted: promoted, progress: { _ in })
+                }
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                // Full-quality cloud conversion has completed. Drop Core ML before baking layers.
+                await converter.unloadModel()
+                let device = MTLCreateSystemDefaultDevice()
+                guard let device, let queue = device.makeCommandQueue() else {
+                    throw GenerationError.portalUnavailable
+                }
+                let asset = try await SplatSceneRenderer.makePortalLayers(cloud: cloud, device: device,
+                    commandQueue: queue)
+                try Task.checkCancellation()
+                try verifyAccess(to: key.source)
+                guard inlinePortalToken == token else { throw CancellationError() }
+                if Self.prefetchEnabled, generation == cloudCacheGeneration { rememberCloud(cloud, for: key) }
+                inlinePortalAsset = asset
+                // Keep the gallery's speculative work paused until the portal is released.
+            } catch is CancellationError {
+                // Navigation, privacy changes, or a second tap retired this request.
+            } catch {
+                if inlinePortalToken == token, !Task.isCancelled { self.error = error.localizedDescription }
+            }
+            if inlinePortalToken != token || inlinePortalAsset == nil {
+                media.endSharpMemoryAdmission()
+            }
+        }
+    }
+
+    func closeInlinePortal(owner: UUID) {
+        guard inlinePortalOwner == owner else { return }
+        clearInlinePortal()
+    }
+
+    func inlinePortalFailed(owner: UUID, photoKey: String, message: String) {
+        guard portalAsset(owner: owner, photoKey: photoKey) != nil else { return }
+        closeInlinePortal(owner: owner)
+        statusOwner = owner
+        error = message
+    }
+
+    func closeInlinePortalAndWait(owner: UUID) async {
+        closeInlinePortal(owner: owner)
+        await inlinePortalCleanup?.value
+    }
+
+    private func clearInlinePortal() {
+        let media = inlinePortalMedia
+        let work = inlinePortalWork
+        let previousCleanup = inlinePortalCleanup
+        inlinePortalToken = nil
+        work?.cancel()
+        inlinePortalWork = nil
+        inlinePortalAsset = nil
+        inlinePortalOwner = nil
+        inlinePortalPhotoKey = nil
+        inlinePortalSource = nil
+        inlinePortalMedia = nil
+        error = nil
+        if statusOwner != nil, status == "Preparing SHARP portal…" {
+            status = nil
+            statusOwner = nil
+        }
+        inlinePortalDraining = true
+        let cleanupToken = UUID()
+        inlinePortalCleanupToken = cleanupToken
+        let cleanup = Task { @MainActor in
+            await previousCleanup?.value
+            await work?.value
+            media?.clearSharpComparison()
+            await media?.waitForSharpComparison()
+            media?.endSharpMemoryAdmission()
+            if inlinePortalCleanupToken == cleanupToken {
+                inlinePortalDraining = false
+                inlinePortalCleanup = nil
+                inlinePortalCleanupToken = nil
+                reconcilePrefetch()
+            }
+        }
+        inlinePortalCleanup = cleanup
     }
 
     private func revokeWorkspace(_ directory: URL) {
@@ -654,12 +813,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private enum GenerationError: LocalizedError {
-        case invalidImage, sceneTooLarge, sourceUnavailable
+        case invalidImage, sceneTooLarge, sourceUnavailable, portalUnavailable
 
         var errorDescription: String? {
             switch self {
             case .invalidImage: return "Couldn’t decode this photo for SHARP."
             case .sourceUnavailable: return "This photo is no longer available."
+            case .portalUnavailable: return "A Metal device is unavailable for the SHARP portal."
             case .sceneTooLarge: return "This SHARP scene is too large to keep on this device."
             }
         }

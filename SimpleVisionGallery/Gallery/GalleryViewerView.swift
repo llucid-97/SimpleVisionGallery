@@ -329,6 +329,8 @@ private struct GalleryViewerPane: View {
     private var sharp: ExperimentalSharpCoordinator { .shared }
     private var nativeSpatialEnabled: Bool { spatialEnabled && !experimentalSharpViewerEnabled }
     @State private var sharpComparisonKey: GallerySharpComparisonKey?
+    @State private var inlineAppleComparison = false
+    @State private var sharpERPTransition: Task<Void, Never>?
     @State private var actionError: String?
     @StateObject private var sharing = GalleryShareController()
     @State private var pendingDelete: GalleryViewerDeleteTarget?
@@ -354,7 +356,19 @@ private struct GalleryViewerPane: View {
     }
 
     private var comparisonImageEntity: Entity? {
-        activeSharpComparisonKey == nil ? nil : media.sharpComparisonEntity
+        let inlineComparison = inlineAppleComparison && sharp.portalAsset(owner: session.id,
+            photoKey: session.currentItem?.cacheKey) != nil
+        return activeSharpComparisonKey == nil && !inlineComparison ? nil : media.sharpComparisonEntity
+    }
+
+    private var inlinePortalAsset: PortalLayerAsset? {
+        guard experimentalSharpViewerEnabled, !vaultCovered,
+              session.currentItem?.mediaType == .image else { return nil }
+        return sharp.portalAsset(owner: session.id, photoKey: session.currentItem?.cacheKey)
+    }
+
+    private var inlineComparisonPhotoKey: String? {
+        inlineAppleComparison && inlinePortalAsset != nil ? session.currentItem?.cacheKey : nil
     }
 
     private var upcomingAssets: [GalleryMediaItem] {
@@ -477,8 +491,11 @@ private struct GalleryViewerPane: View {
                         Text(actionError).font(.caption).foregroundStyle(.red).lineLimit(2)
                     } else if let errorMessage = deleteQueue.errorMessage {
                         Text(errorMessage).font(.caption).foregroundStyle(.red).lineLimit(2)
-                    } else if activeSharpComparisonKey != nil, let message = media.sharpComparisonStatus {
+                    } else if (activeSharpComparisonKey != nil || inlineAppleComparison),
+                              let message = media.sharpComparisonStatus {
                         Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    } else if inlineAppleComparison && comparisonImageEntity == nil {
+                        ProgressView("Preparing Apple Spatial Scene…").font(.caption)
                     } else if let message = media.status {
                         Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
@@ -489,6 +506,11 @@ private struct GalleryViewerPane: View {
         .task(id: loadKey) {
             let requestedKey = loadKey
             loadedKey = nil
+            if !experimentalSharpViewerEnabled || inlinePortalAsset != nil || sharp.isBuildingInlinePortal(owner: session.id) {
+                sharp.closeInlinePortal(owner: session.id)
+                inlineAppleComparison = false
+                clearSharpComparison()
+            }
             if !experimentalSharpViewerEnabled {
                 clearSharpComparison()
                 await sharp.cancelAndWait(owner: session.id)
@@ -509,10 +531,17 @@ private struct GalleryViewerPane: View {
                   key.photoKey == item.cacheKey, !Task.isCancelled else { return }
             await media.loadSharpComparison(for: item)
         }
+        .task(id: inlineComparisonPhotoKey) {
+            guard inlineComparisonPhotoKey != nil, let item = session.currentItem, !Task.isCancelled else { return }
+            await media.loadSharpComparison(for: item)
+        }
         .onDisappear {
+            sharpERPTransition?.cancel()
+            sharpERPTransition = nil
             sharp.updatePrefetch(owner: session.id, items: [],
                                  enabled: experimentalSharpViewerEnabled, sceneActive: false)
             clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
             loadedKey = nil
             media.cancel()
@@ -539,15 +568,18 @@ private struct GalleryViewerPane: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryVaultWillLock)) { _ in
             clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryVaultDidHideItems)) { note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
             if let id = session.currentItem?.localIdentifier, ids.contains(id) {
                 clearSharpComparison()
+                sharp.closeInlinePortal(owner: session.id)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
             clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
             sharing.tearDown()
         }
         .onChange(of: prefetchKeys) { _, _ in refreshPrefetch() }
@@ -558,7 +590,10 @@ private struct GalleryViewerPane: View {
             refreshSharpPrefetch()
             media.setSpatialImagePrefetch(!enabled)
             if !enabled {
+                sharpERPTransition?.cancel()
+                sharpERPTransition = nil
                 clearSharpComparison()
+                sharp.closeInlinePortal(owner: session.id)
                 sharp.cancel(owner: session.id)
             }
         }
@@ -568,8 +603,17 @@ private struct GalleryViewerPane: View {
             }
         }
         .onChange(of: session.currentItem?.cacheKey) { _, _ in
+            sharpERPTransition?.cancel()
+            sharpERPTransition = nil
             clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            sharpERPTransition?.cancel()
+            sharpERPTransition = nil
+            clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
         }
         .onChange(of: session.currentItem?.localIdentifier) { _, newID in
             if let target = moveTarget, target.sessionID == session.id,
@@ -749,6 +793,16 @@ private struct GalleryViewerPane: View {
         } else if session.currentItem == nil {
             ContentUnavailableView("No items left", systemImage: "photo",
                 description: Text("Moved items stay in their destination album."))
+        } else if let asset = inlinePortalAsset, inlineAppleComparison,
+                  let entity = comparisonImageEntity {
+            GalleryRealityImage(entity: entity, initialYawDegrees: Float(backingYaw),
+                initialPitchDegrees: Float(backingPitch))
+        } else if let asset = inlinePortalAsset {
+            SharpPortalRealityView(asset: asset, initialYawDegrees: Float(backingYaw),
+                initialPitchDegrees: Float(backingPitch), onFailure: { message in
+                    guard let photoKey = session.currentItem?.cacheKey else { return }
+                    sharp.inlinePortalFailed(owner: session.id, photoKey: photoKey, message: message)
+                })
         } else if media.isLoading {
             ProgressView("\(session.currentItem?.mediaType == .video ? "Loading video" : "Preparing photo")…")
                 .tint(.white).foregroundStyle(.white)
@@ -800,17 +854,20 @@ private struct GalleryViewerPane: View {
 
             if session.currentItem?.mediaType == .image {
                 if experimentalSharpViewerEnabled {
-                    Button { startSharp(.portal) } label: {
-                        GalleryViewerActionLabel(title: "Spatial Scene", symbol: "cube")
+                    Button { toggleInlineSharp() } label: {
+                        let showingSharp = inlinePortalAsset != nil || sharp.isBuildingInlinePortal(owner: session.id)
+                        GalleryViewerActionLabel(title: showingSharp ? "Original" : "Spatial Scene",
+                            symbol: showingSharp ? "photo" : "cube")
                     }
                     .accessibilityLabel("Show spatial scene")
                     .accessibilityIdentifier("gallery-viewer-spatial")
-                    .accessibilityValue(comparisonImageEntity == nil ? "Original" : "Apple Spatial Scene")
+                    .accessibilityValue(inlinePortalAsset == nil ? "Original" :
+                        (inlineAppleComparison ? "Apple Spatial Scene" : "SHARP Portal"))
                     .contextMenu {
                         Button("Normal 2D Spatial Scene (SHARP)") { startSharp(.portal) }
                         Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive) }
                     }
-                    .disabled(!sharp.canStart)
+                    .disabled(!sharp.canStart && inlinePortalAsset == nil && !sharp.isBuildingInlinePortal(owner: session.id))
                 } else {
                     Button { spatialEnabled.toggle() } label: {
                         GalleryViewerActionLabel(title: spatialEnabled ? "Original" : "Spatial Scene",
@@ -910,7 +967,23 @@ private struct GalleryViewerPane: View {
 
     @ViewBuilder
     private var sharpControls: some View {
-        if experimentalSharpViewerEnabled, let token = sharp.presentationToken,
+        if experimentalSharpViewerEnabled, inlinePortalAsset != nil {
+            Divider()
+            HStack(spacing: 8) {
+                Button(inlineAppleComparison ? "Show SHARP" : "Compare Apple") {
+                    if inlineAppleComparison {
+                        clearSharpComparison()
+                    } else {
+                        inlineAppleComparison = true
+                    }
+                }
+                .hoverEffect(.highlight)
+                .accessibilityIdentifier("gallery-sharp-inline-compare")
+                Button("Original") { toggleInlineSharp() }
+                    .hoverEffect(.highlight)
+                    .accessibilityIdentifier("gallery-sharp-inline-close")
+            }
+        } else if experimentalSharpViewerEnabled, let token = sharp.presentationToken,
            let placement = sharp.controls(owner: session.id, photoKey: session.currentItem?.cacheKey) {
             Divider()
             GallerySharpControlBar(
@@ -926,10 +999,42 @@ private struct GalleryViewerPane: View {
     }
 
     private func startSharp(_ mode: SplatViewingMode) {
-        guard sharp.canStart, let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
+        guard let item = session.currentItem, item.mediaType == .image, !vaultCovered else { return }
         clearSharpComparison()
-        sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
-            dismiss: dismissImmersiveSpace, media: media)
+        if mode == .portal {
+            guard sharp.canStart else { return }
+            sharp.startInlinePortal(item: item, owner: session.id, media: media)
+        } else {
+            if inlinePortalAsset != nil || sharp.isBuildingInlinePortal(owner: session.id) {
+                let owner = session.id
+                let photoKey = item.cacheKey
+                sharpERPTransition?.cancel()
+                sharpERPTransition = Task { @MainActor in
+                    await sharp.closeInlinePortalAndWait(owner: owner)
+                    guard !Task.isCancelled, experimentalSharpViewerEnabled, !vaultCovered,
+                          session.id == owner, session.currentItem?.cacheKey == photoKey else {
+                        sharpERPTransition = nil
+                        return
+                    }
+                    sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
+                        dismiss: dismissImmersiveSpace, media: media)
+                    sharpERPTransition = nil
+                }
+            } else if sharp.canStart {
+                sharp.start(item: item, owner: session.id, mode: mode, open: openImmersiveSpace,
+                    dismiss: dismissImmersiveSpace, media: media)
+            }
+        }
+    }
+
+    private func toggleInlineSharp() {
+        if inlinePortalAsset != nil || sharp.isBuildingInlinePortal(owner: session.id) {
+            inlineAppleComparison = false
+            clearSharpComparison()
+            sharp.closeInlinePortal(owner: session.id)
+        } else {
+            startSharp(.portal)
+        }
     }
 
     private func toggleSharpComparison() {
@@ -943,7 +1048,7 @@ private struct GalleryViewerPane: View {
     }
 
     private func clearSharpComparison() {
-        guard sharpComparisonKey != nil else { return }
+        inlineAppleComparison = false
         sharpComparisonKey = nil
         media.clearSharpComparison()
     }
