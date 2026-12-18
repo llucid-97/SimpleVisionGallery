@@ -86,22 +86,27 @@ struct SharpPortalRealityView: View {
 
         let portalCenter = apertureCenter(in: asset)
         let sortGroup = ModelSortGroup()
+        let mipLevels = asset.atlasPageStride.isMultiple(of: 2)
+            ? min(2, asset.maxSafeMipLevels, asset.colorAtlas.mipmapLevelCount) : 1
         let samplerDesc = MTLSamplerDescriptor()
         samplerDesc.minFilter = .linear
         samplerDesc.magFilter = .linear
-        samplerDesc.mipFilter = .notMipmapped
+        samplerDesc.mipFilter = mipLevels > 1 ? .linear : .notMipmapped
         samplerDesc.maxAnisotropy = 1
         samplerDesc.sAddressMode = .clampToEdge
         samplerDesc.tAddressMode = .clampToEdge
         let depths = Array(Set(asset.tiles.map(\.centerDepthMeters))).sorted(by: >)
-        if let farthest = depths.first, let image = portal.backdropImage,
-           let backdrop = try? await makeBackdrop(image, depth: farthest + 0.05, sampler: samplerDesc) {
+        let minCornerZ = asset.tiles.lazy.map { tile in
+            min(tile.bottomLeftMeters.z, tile.bottomRightMeters.z, tile.topRightMeters.z, tile.topLeftMeters.z)
+        }.min()
+        if let minCornerZ, let image = portal.backdropImage,
+           let backdrop = try? await makeBackdrop(image, depth: -minCornerZ + 0.05, sampler: samplerDesc) {
             backdrop.components.set(ModelSortGroupComponent(group: sortGroup, order: 0))
             world.addChild(backdrop)
         }
         try Task.checkCancellation()
         let colorTexture = try await makeStraightAlphaTexture(
-            from: asset.colorAtlas, pageStride: asset.atlasPageStride,
+            from: asset.colorAtlas, pageStride: asset.atlasPageStride, mipLevels: mipLevels,
             device: device, commandQueue: commandQueue, feather: !world.children.isEmpty
         )
         try Task.checkCancellation()
@@ -162,14 +167,9 @@ struct SharpPortalRealityView: View {
         textureCoordinates.reserveCapacity(tiles.count * 4)
         indices.reserveCapacity(tiles.count * 6)
 
+        // Exported corners already face -Z. Move the aperture to the origin.
+        let translation = SIMD3(-apertureCenter.x, -apertureCenter.y, asset.apertureDepthMeters)
         for tile in tiles {
-            let left = tile.minBoundsMeters.x - apertureCenter.x
-            let right = tile.maxBoundsMeters.x - apertureCenter.x
-            let bottom = tile.minBoundsMeters.y - apertureCenter.y
-            let top = tile.maxBoundsMeters.y - apertureCenter.y
-            // Capture geometry is X-right/Y-up and lies at z=-depth. Translate
-            // it by apertureDepth so the rounded opening sits on z=0.
-            let z = asset.apertureDepthMeters - tile.centerDepthMeters
             let u0 = tile.uvOrigin.x
             let v0 = tile.uvOrigin.y
             let u1 = u0 + tile.uvSize.x
@@ -179,8 +179,8 @@ struct SharpPortalRealityView: View {
             // Counter-clockwise from the viewer (+Z): bottom-left, bottom-right,
             // top-right, top-left. X is never reflected.
             positions.append(contentsOf: [
-                SIMD3(left, bottom, z), SIMD3(right, bottom, z),
-                SIMD3(right, top, z), SIMD3(left, top, z)
+                tile.bottomLeftMeters + translation, tile.bottomRightMeters + translation,
+                tile.topRightMeters + translation, tile.topLeftMeters + translation
             ])
             // The export's Metal UVs map top-left to (u0,v0) and bottom-right
             // to (u1,v1). RealityKit's bottom-left UV origin requires 1-v.
@@ -234,7 +234,7 @@ struct SharpPortalRealityView: View {
     /// result into a shader-read-only LowLevelTexture for TextureResource.
     @MainActor
     private func makeStraightAlphaTexture(from source: any MTLTexture,
-                                          pageStride: Int,
+                                          pageStride: Int, mipLevels: Int,
                                           device: any MTLDevice,
                                           commandQueue: any MTLCommandQueue,
                                           feather: Bool) async throws -> TextureResource {
@@ -243,6 +243,7 @@ struct SharpPortalRealityView: View {
         let intermediateDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: source.pixelFormat, width: width, height: height, mipmapped: false
         )
+        intermediateDescriptor.mipmapLevelCount = mipLevels
         intermediateDescriptor.usage = [.shaderRead, .shaderWrite]
         intermediateDescriptor.storageMode = .private
         guard let intermediate = device.makeTexture(descriptor: intermediateDescriptor) else {
@@ -259,7 +260,7 @@ struct SharpPortalRealityView: View {
             width: width,
             height: height,
             depth: 1,
-            mipmapLevelCount: 1,
+            mipmapLevelCount: mipLevels,
             arrayLength: 1,
             textureUsage: [.shaderRead]
         )
@@ -271,19 +272,18 @@ struct SharpPortalRealityView: View {
         let atlasSize = SIMD2(Float(width), Float(height))
         let camera = asset.camera
         var photoSize = SIMD2(Float(camera.imageWidth), Float(camera.imageHeight))
-        var slots = [SIMD4<Float>](repeating: .zero, count: feather ? columns * rows : 1)
+        var photoOrigins = [SIMD2<Float>](repeating: .zero, count: feather ? columns * rows : 1)
         if feather {
             for tile in asset.tiles {
                 let origin = tile.uvOrigin * atlasSize
                 let slot = Int(origin.y) / pageStride * columns + Int(origin.x) / pageStride
-                let start = SIMD2(Float(tile.tileX * 16), Float(tile.tileY * 16)) + 0.5
-                slots[slot] = SIMD4(start.x, start.y, floor(origin.x), floor(origin.y))
+                photoOrigins[slot] = SIMD2(Float(tile.tileX * 16), Float(tile.tileY * 16))
             }
         } else {
             photoSize = .zero
         }
-        guard let slotBuffer = device.makeBuffer(bytes: slots,
-            length: slots.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared) else {
+        guard let slotBuffer = device.makeBuffer(bytes: photoOrigins,
+            length: photoOrigins.count * MemoryLayout<SIMD2<Float>>.stride, options: .storageModeShared) else {
             throw PortalViewError.textureAllocation
         }
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -291,28 +291,39 @@ struct SharpPortalRealityView: View {
             throw PortalViewError.commandBuffer
         }
         compute.setComputePipelineState(pipeline)
-        compute.setTexture(source, index: 0)
-        compute.setTexture(intermediate, index: 1)
-        var strideParam = UInt32(max(pageStride, 1))
-        compute.setBytes(&strideParam, length: MemoryLayout<UInt32>.stride, index: 0)
         compute.setBuffer(slotBuffer, offset: 0, index: 1)
         compute.setBytes(&photoSize, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
         let threads = MTLSize(width: 8, height: 8, depth: 1)
-        let groups = MTLSize(width: (width + threads.width - 1) / threads.width,
-                             height: (height + threads.height - 1) / threads.height,
-                             depth: 1)
-        compute.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+        for level in 0..<mipLevels {
+            let levels = level..<(level + 1)
+            guard let input = source.makeTextureView(pixelFormat: source.pixelFormat, textureType: .type2D,
+                                                     levels: levels, slices: 0..<1),
+                  let output = intermediate.makeTextureView(pixelFormat: source.pixelFormat, textureType: .type2D,
+                                                            levels: levels, slices: 0..<1) else {
+                compute.endEncoding()
+                throw PortalViewError.textureAllocation
+            }
+            compute.setTexture(input, index: 0)
+            compute.setTexture(output, index: 1)
+            var layout = SIMD2(UInt32(pageStride >> level), UInt32(level))
+            compute.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
+            let groups = MTLSize(width: (input.width + threads.width - 1) / threads.width,
+                                 height: (input.height + threads.height - 1) / threads.height, depth: 1)
+            compute.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+        }
         compute.endEncoding()
 
         let destination = lowLevelTexture.replace(using: commandBuffer)
         guard let blit = commandBuffer.makeBlitCommandEncoder() else {
             throw PortalViewError.commandBuffer
         }
-        blit.copy(from: intermediate, sourceSlice: 0, sourceLevel: 0,
-                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: width, height: height, depth: 1),
-                  to: destination, destinationSlice: 0, destinationLevel: 0,
-                  destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        for level in 0..<mipLevels {
+            let size = MTLSize(width: max(1, width >> level), height: max(1, height >> level), depth: 1)
+            blit.copy(from: intermediate, sourceSlice: 0, sourceLevel: level,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
+                      to: destination, destinationSlice: 0, destinationLevel: level,
+                      destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
         blit.endEncoding()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             commandBuffer.addCompletedHandler { buffer in
@@ -335,11 +346,12 @@ struct SharpPortalRealityView: View {
     kernel void unpremultiplyAtlas(
         texture2d<half, access::read> source [[texture(0)]],
         texture2d<half, access::write> destination [[texture(1)]],
-        constant uint &pageStride [[buffer(0)]],
-        device const float4 *slots [[buffer(1)]],
+        constant uint2 &layout [[buffer(0)]],
+        device const float2 *photoOrigins [[buffer(1)]],
         constant float2 &photoSize [[buffer(2)]],
         uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= source.get_width() || gid.y >= source.get_height()) return;
+        uint pageStride = layout.x;
         half4 pixel = source.read(gid);
         half alpha = pixel.a;
         if (alpha > half(0.000001)) {
@@ -371,11 +383,15 @@ struct SharpPortalRealityView: View {
         if (photoSize.x > 0.0f && alpha > 0.0h) {
             uint columns = (source.get_width() + pageStride - 1) / pageStride;
             uint2 cell = gid / pageStride;
-            float4 slot = slots[cell.y * columns + cell.x];
-            // A 16-pixel step includes a shared endpoint. Repeat that endpoint
-            // in the guards and clip partial final tiles to the photo extent.
-            float2 local = clamp(float2(gid) - slot.zw, 0.0f, 16.0f);
-            float2 uv = saturate((slot.xy + local) / photoSize);
+            float2 photoOrigin = photoOrigins[cell.y * columns + cell.x];
+            uint level = layout.y;
+            uint guardBefore = 2u >> level;
+            uint innerSpan = 16u >> level;
+            // Map texel centers back to photo pixels before clamping the shared
+            // endpoints. Mip 1 centers are 1, 3, ... instead of 0.5, 1.5, ...
+            float2 local = float2(gid - cell * pageStride) + 0.5f - float(guardBefore);
+            float2 offset = clamp(local * float(1u << level), 0.5f, float(innerSpan << level) + 0.5f);
+            float2 uv = saturate((photoOrigin + offset) / photoSize);
             float2 edge = min(uv, 1.0f - uv);
             pixel.a *= half(smoothstep(0.0f, 0.04f, min(edge.x, edge.y)));
         }
