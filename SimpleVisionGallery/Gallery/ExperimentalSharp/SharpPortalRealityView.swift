@@ -64,6 +64,7 @@ struct SharpPortalRealityView: View {
             throw PortalViewError.unsupportedAtlas
         }
         let colorTexture = try await makeStraightAlphaTexture(from: asset.colorAtlas,
+                                                               pageStride: asset.atlasPageStride,
                                                                device: device,
                                                                commandQueue: commandQueue)
         try Task.checkCancellation()
@@ -90,7 +91,15 @@ struct SharpPortalRealityView: View {
 
         let portalCenter = apertureCenter(in: asset)
         let sortGroup = ModelSortGroup()
-        var material = UnlitMaterial(texture: colorTexture)
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .notMipmapped
+        samplerDesc.maxAnisotropy = 1
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        var material = UnlitMaterial()
+        material.color = .init(texture: .init(colorTexture, sampler: .init(samplerDesc)))
         material.blending = .transparent(opacity: .init(scale: 1))
         // Each depth layer is explicitly submitted back-to-front. Disable depth
         // writes/tests so one translucent layer cannot hide a later layer.
@@ -195,6 +204,7 @@ struct SharpPortalRealityView: View {
     /// result into a shader-read-only LowLevelTexture for TextureResource.
     @MainActor
     private func makeStraightAlphaTexture(from source: any MTLTexture,
+                                          pageStride: Int,
                                           device: any MTLDevice,
                                           commandQueue: any MTLCommandQueue) async throws -> TextureResource {
         let width = source.width
@@ -230,6 +240,8 @@ struct SharpPortalRealityView: View {
         compute.setComputePipelineState(pipeline)
         compute.setTexture(source, index: 0)
         compute.setTexture(intermediate, index: 1)
+        var strideParam = UInt32(max(pageStride, 1))
+        compute.setBytes(&strideParam, length: MemoryLayout<UInt32>.stride, index: 0)
         let threads = MTLSize(width: 8, height: 8, depth: 1)
         let groups = MTLSize(width: (width + threads.width - 1) / threads.width,
                              height: (height + threads.height - 1) / threads.height,
@@ -268,6 +280,7 @@ struct SharpPortalRealityView: View {
     kernel void unpremultiplyAtlas(
         texture2d<half, access::read> source [[texture(0)]],
         texture2d<half, access::write> destination [[texture(1)]],
+        constant uint &pageStride [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= source.get_width() || gid.y >= source.get_height()) return;
         half4 pixel = source.read(gid);
@@ -275,10 +288,10 @@ struct SharpPortalRealityView: View {
         if (alpha > half(0.000001)) {
             pixel.rgb = pixel.rgb / alpha;
         } else {
-            // Dilate only one texel, bounded to the current 17x17 tile slot, so
+            // Dilate only one texel, bounded to the current tile slot, so
             // straight-alpha bilinear edge samples don't acquire a black fringe.
-            uint2 cellMin = (gid / 17) * 17;
-            uint2 cellMax = min(cellMin + uint2(16),
+            uint2 cellMin = (gid / pageStride) * pageStride;
+            uint2 cellMax = min(cellMin + uint2(pageStride - 1),
                                 uint2(source.get_width() - 1, source.get_height() - 1));
             half3 edgeColor = half3(0.0);
             half bestAlpha = half(0.000001);
