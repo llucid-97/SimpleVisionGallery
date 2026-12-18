@@ -47,11 +47,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let id: String
         let revision: Date?
         let vaultID: UUID?
+        let inVaultBin: Bool
 
         init(_ item: GalleryMediaItem) {
             id = item.localIdentifier
             revision = item.modificationDate
             vaultID = item.vaultRecord?.id
+            inVaultBin = item.vaultRecord.map(GalleryVaultRecycleBin.contains) ?? false
         }
     }
 
@@ -80,10 +82,20 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         .appending(path: "gallery-experimental-sharp", directoryHint: .isDirectory)
     private static let cacheByteLimit = 384 * 1024 * 1024
     private static let cacheEntryLimit = 4
+    private static let portalCloudCacheLimit = 2
 
     private let converter = SharpImageConverter()
     private var cache: [CacheKey: CachedScene] = [:]
     private var usageOrder: [CacheKey] = []
+    private var cloudCache: [CacheKey: SharpGaussianCloud] = [:]
+    private var cloudUsageOrder: [CacheKey] = []
+    private var prefetchDemand: [UUID: [GalleryMediaItem]] = [:]
+    private var prefetchOwners: [UUID] = []
+    private var failedPrefetches: Set<CacheKey> = []
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchingKey: CacheKey?
+    private var prefetchingTask: Task<SharpGaussianCloud, Error>?
+    private var cloudCacheGeneration = 0
     private var subscriptions: Set<AnyCancellable> = []
     private var request: Request?
     private var pendingRequest: Request?
@@ -164,6 +176,13 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         notifications.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
             self?.revalidatePhotos()
         }.store(in: &subscriptions)
+        notifications.publisher(for: UIApplication.didReceiveMemoryWarningNotification).sink { [weak self] _ in
+            self?.resetPrefetch()
+        }.store(in: &subscriptions)
+        notifications.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                if !Self.prefetchEnabled { self?.resetPrefetch() }
+            }.store(in: &subscriptions)
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
@@ -172,6 +191,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     private var sources: Set<Source> {
         var sources = Set(cache.keys.map(\.source))
+        sources.formUnion(cloudCache.keys.map(\.source))
+        sources.formUnion(prefetchDemand.values.flatMap { $0.map(Source.init) })
+        if let prefetchingKey { sources.insert(prefetchingKey.source) }
         if let request { sources.insert(request.key.source) }
         if let pendingRequest { sources.insert(pendingRequest.key.source) }
         return sources
@@ -191,7 +213,122 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         return Set((0..<results.count).map { Source(.photos(results.object(at: $0))) })
     }
 
+    private static var prefetchEnabled: Bool {
+        UserDefaults.standard.bool(forKey: GalleryViewerPreferences.experimentalSharpViewerKey)
+    }
+
+    func updatePrefetch(owner: UUID, items: [GalleryMediaItem], enabled: Bool, sceneActive: Bool) {
+        guard enabled else {
+            resetPrefetch()
+            return
+        }
+        let items = sceneActive ? Array(items.lazy.filter { $0.mediaType == .image }.prefix(Self.portalCloudCacheLimit)) : []
+        if prefetchDemand[owner]?.map(Source.init) != items.map(Source.init) {
+            prefetchOwners.removeAll { $0 == owner }
+            prefetchDemand[owner] = items.isEmpty ? nil : items
+            if !items.isEmpty { prefetchOwners.insert(owner, at: 0) }
+        }
+        reconcilePrefetch()
+    }
+
+    private var prefetchWindow: [(key: CacheKey, item: GalleryMediaItem)] {
+        var window: [(key: CacheKey, item: GalleryMediaItem)] = []
+        for owner in prefetchOwners {
+            for item in prefetchDemand[owner] ?? [] {
+                let key = CacheKey(source: Source(item), mode: .portal)
+                guard !window.contains(where: { $0.key == key }) else { continue }
+                window.append((key, item))
+                if window.count == Self.portalCloudCacheLimit { return window }
+            }
+        }
+        return window
+    }
+
+    private func resetPrefetch() {
+        prefetchDemand.removeAll()
+        prefetchOwners.removeAll()
+        failedPrefetches.removeAll()
+        cloudCache.removeAll()
+        cloudUsageOrder.removeAll()
+        cloudCacheGeneration += 1
+        stopPrefetch()
+    }
+
+    private func stopPrefetch() {
+        prefetchingTask?.cancel()
+        prefetchTask?.cancel()
+    }
+
+    private func reconcilePrefetch() {
+        // During foreground work the worker may be draining a promoted pass.
+        guard work == nil, state == nil else { return }
+        let window = prefetchWindow
+        let keys = Set(window.map(\.key))
+        failedPrefetches.formIntersection(keys)
+        guard Self.prefetchEnabled, !window.isEmpty, let model = Self.findModel().url else {
+            stopPrefetch()
+            return
+        }
+        if let prefetchingKey, !keys.contains(prefetchingKey) { stopPrefetch() }
+        guard prefetchTask == nil else { return }
+        let batch = window.filter { cloudCache[$0.key] == nil && !failedPrefetches.contains($0.key) }
+        guard !batch.isEmpty else { return }
+        for key in window.map(\.key) where cloudCache[key] != nil { touchCloud(key) }
+        prefetchTask = Task(priority: .utility) {
+            for (key, item) in batch {
+                guard !Task.isCancelled, Self.prefetchEnabled, work == nil, state == nil,
+                      Self.findModel().url == model else { break }
+                guard prefetchWindow.contains(where: { $0.key == key }) else { continue }
+                makeRoomForCloud()
+                let conversion = Task {
+                    try await convertPortal(item: item, source: key.source, model: model, keepModelLoaded: true)
+                }
+                prefetchingKey = key
+                prefetchingTask = conversion
+                let result = await conversion.result
+                prefetchingTask = nil
+                prefetchingKey = nil
+                // Promotion cancels the batch but leaves its current conversion running.
+                guard !Task.isCancelled, Self.prefetchEnabled else { break }
+                switch result {
+                case .success(let cloud): rememberCloud(cloud, for: key)
+                case .failure: failedPrefetches.insert(key)
+                }
+            }
+            await converter.unloadModel()
+            prefetchTask = nil
+            reconcilePrefetch()
+        }
+    }
+
+    private func touchCloud(_ key: CacheKey) {
+        cloudUsageOrder.removeAll { $0 == key }
+        cloudUsageOrder.append(key)
+    }
+
+    private func evictCloud(_ key: CacheKey) {
+        cloudUsageOrder.removeAll { $0 == key }
+        cloudCache[key] = nil
+    }
+
+    private func makeRoomForCloud() {
+        if cloudCache.count >= Self.portalCloudCacheLimit, let oldest = cloudUsageOrder.first {
+            evictCloud(oldest)
+        }
+    }
+
+    private func rememberCloud(_ cloud: SharpGaussianCloud, for key: CacheKey) {
+        cloudCache[key] = cloud
+        touchCloud(key)
+    }
+
     private func invalidate(where matches: (Source) -> Bool) {
+        for owner in prefetchOwners {
+            prefetchDemand[owner]?.removeAll { matches(Source($0)) }
+        }
+        if let prefetchingKey, matches(prefetchingKey.source) { stopPrefetch() }
+        for key in cloudUsageOrder.filter({ matches($0.source) }) { evictCloud(key) }
+        failedPrefetches = failedPrefetches.filter { !matches($0.source) }
         if let pendingRequest, matches(pendingRequest.key.source) {
             cancel(owner: pendingRequest.owner)
         }
@@ -200,6 +337,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             revokeWorkspace(request.directory)
         }
         for key in usageOrder.filter({ matches($0.source) }) { evict(key) }
+        reconcilePrefetch()
     }
 
     private func revokeWorkspace(_ directory: URL) {
@@ -232,6 +370,12 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
         let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
                            directory: directory, dismiss: dismiss, media: media)
+        let generation = cloudCacheGeneration
+        let drain = prefetchTask
+        let promoted = mode == .portal && cloudCache[key] == nil &&
+            prefetchingKey == key && prefetchingTask?.isCancelled == false ? prefetchingTask : nil
+        // Stop the batch immediately. Only a matching pass may run to completion.
+        if promoted == nil { stopPrefetch() } else { prefetchTask?.cancel() }
         let previousDismissal = beginDismissal()
         pendingRequest = next
         status = "Preparing SHARP scene…"
@@ -244,6 +388,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 if cache[key]?.directory != directory { try? FileManager.default.removeItem(at: directory) }
             }
             do {
+                await drain?.value
                 await previousDismissal?.value
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
@@ -252,7 +397,8 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 await media.beginSharpMemoryAdmission(for: item)
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
-                try await prepareScene(item: item, request: next, model: model)
+                try await prepareScene(item: item, request: next, model: model,
+                                       promoted: promoted, cacheGeneration: generation)
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
                 await openPresentation(token: token, open: open)
@@ -264,8 +410,26 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
     }
 
-    private func prepareScene(item: GalleryMediaItem, request: Request, model: URL) async throws {
+    private func prepareScene(item: GalleryMediaItem, request: Request, model: URL,
+                              promoted: Task<SharpGaussianCloud, Error>?, cacheGeneration: Int) async throws {
+        do {
+            try await generateScene(item: item, request: request, model: model,
+                                    promoted: promoted, cacheGeneration: cacheGeneration)
+        } catch {
+            await converter.unloadModel()
+            throw error
+        }
+        await converter.unloadModel()
+    }
+
+    private func generateScene(item: GalleryMediaItem, request: Request, model: URL,
+                               promoted: Task<SharpGaussianCloud, Error>?, cacheGeneration: Int) async throws {
         let key = request.key
+        if let cloud = cloudCache[key] {
+            touchCloud(key)
+            pendingScene = .cloud(cloud)
+            return
+        }
         if let cached = cache[key], FileManager.default.fileExists(atPath: cached.ply.path),
            FileManager.default.fileExists(atPath: cached.ply.deletingPathExtension().appendingPathExtension("camera.json").path) {
             touch(key)
@@ -284,12 +448,12 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         status = "Reading photo…"
         switch key.mode {
         case .portal:
-            let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+            let cloud = try await portalCloud(item: item, source: key.source, model: model,
+                                              promoted: promoted, progress: progress)
             try Task.checkCancellation()
-            pendingScene = .cloud(try await converter.convertToCloud(
-                cgImage: input.image, focalLengthPx: input.focalLengthPx, sourceImage: "photo",
-                modelURL: model, keepModelLoaded: false, progress: progress
-            ))
+            try verifyAccess(to: key.source)
+            if Self.prefetchEnabled, cacheGeneration == cloudCacheGeneration { rememberCloud(cloud, for: key) }
+            pendingScene = .cloud(cloud)
         case .immersive:
             let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
             try Task.checkCancellation()
@@ -302,6 +466,39 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             try remember(url, directory: request.directory, for: key)
             pendingScene = .erp(url)
         }
+    }
+
+    private func portalCloud(item: GalleryMediaItem, source: Source, model: URL,
+                             promoted: Task<SharpGaussianCloud, Error>?,
+                             progress: @escaping @Sendable (String) -> Void) async throws -> SharpGaussianCloud {
+        if let promoted {
+            do {
+                return try await promoted.value
+            } catch {
+                if promoted.isCancelled || error is CancellationError { throw CancellationError() }
+                // Retry a failed speculative read or inference as foreground work.
+            }
+        }
+        try Task.checkCancellation()
+        makeRoomForCloud()
+        return try await convertPortal(item: item, source: source, model: model,
+                                       keepModelLoaded: false, progress: progress)
+    }
+
+    private func convertPortal(item: GalleryMediaItem, source: Source, model: URL, keepModelLoaded: Bool,
+                               progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> SharpGaussianCloud {
+        try Task.checkCancellation()
+        try verifyAccess(to: source)
+        let input = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+        try Task.checkCancellation()
+        if keepModelLoaded, !Self.prefetchEnabled || Self.findModel().url != model { throw CancellationError() }
+        let cloud = try await converter.convertToCloud(
+            cgImage: input.image, focalLengthPx: input.focalLengthPx, sourceImage: "photo",
+            modelURL: model, keepModelLoaded: keepModelLoaded, progress: progress
+        )
+        try Task.checkCancellation()
+        try verifyAccess(to: source)
+        return cloud
     }
 
     private func openPresentation(token: UUID, open: OpenImmersiveSpaceAction) async {
@@ -344,6 +541,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             status = nil
             error = nil
             work?.cancel()
+            if work != nil { stopPrefetch() }
         }
         if request?.owner == owner { close() }
     }
@@ -382,6 +580,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func finishRequest(_ finished: Request) {
+        defer { reconcilePrefetch() }
         guard request?.token == finished.token else { return }
         pendingScene = nil
         finished.media.endSharpMemoryAdmission()
@@ -420,7 +619,8 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private func verifyAccess(to source: Source) throws {
         if let id = source.vaultID {
             guard GalleryVaultStorage.shared.isUnlocked,
-                  GalleryVaultService.shared.records.contains(where: { $0.id == id && $0.modificationDate == source.revision })
+                  let record = GalleryVaultService.shared.records.first(where: { $0.id == id }),
+                  Source(.vault(record)) == source
             else { throw GenerationError.sourceUnavailable }
         } else if !Self.visiblePhotos(ids: [source.id]).contains(source) {
             throw GenerationError.sourceUnavailable

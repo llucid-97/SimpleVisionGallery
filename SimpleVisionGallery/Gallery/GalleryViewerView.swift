@@ -368,6 +368,13 @@ private struct GalleryViewerPane: View {
 
     private var prefetchAssets: [GalleryMediaItem] { upcomingAssets + precedingAssets }
 
+    private var sharpPrefetchItems: [GalleryMediaItem] {
+        guard experimentalSharpViewerEnabled else { return [] }
+        let nextPhoto = session.nextItem.flatMap { $0.mediaType == .image ? $0 : nil }
+            ?? upcomingAssets.first { $0.mediaType == .image }
+        return [session.currentItem, nextPhoto].compactMap { $0 }.filter { $0.mediaType == .image }
+    }
+
     private var prefetchKeys: [GalleryViewerLoadKey] {
         prefetchAssets.map {
             GalleryViewerLoadKey(assetID: $0.localIdentifier, modified: $0.modificationDate, spatial: true)
@@ -375,12 +382,18 @@ private struct GalleryViewerPane: View {
     }
 
     private func refreshPrefetch() {
+        if experimentalSharpViewerEnabled { refreshSharpPrefetch() }
         guard scenePhase == .active else {
             return
         }
         // Keep a matching in-flight lookahead alive until load promotes it.
         guard loadedKey == loadKey, !media.isLoading else { return }
         media.prefetch(items: prefetchAssets)
+    }
+
+    private func refreshSharpPrefetch() {
+        sharp.updatePrefetch(owner: session.id, items: sharpPrefetchItems,
+                             enabled: experimentalSharpViewerEnabled, sceneActive: scenePhase == .active)
     }
 
     private var mediaAspectRatio: Double? {
@@ -497,6 +510,8 @@ private struct GalleryViewerPane: View {
             await media.loadSharpComparison(for: item)
         }
         .onDisappear {
+            sharp.updatePrefetch(owner: session.id, items: [],
+                                 enabled: experimentalSharpViewerEnabled, sceneActive: false)
             clearSharpComparison()
             if experimentalSharpViewerEnabled { sharp.cancel(owner: session.id) }
             loadedKey = nil
@@ -536,7 +551,11 @@ private struct GalleryViewerPane: View {
             sharing.tearDown()
         }
         .onChange(of: prefetchKeys) { _, _ in refreshPrefetch() }
+        .onChange(of: sharpPrefetchItems.map(\.cacheKey)) { _, _ in
+            if experimentalSharpViewerEnabled { refreshSharpPrefetch() }
+        }
         .onChange(of: experimentalSharpViewerEnabled) { _, enabled in
+            refreshSharpPrefetch()
             media.setSpatialImagePrefetch(!enabled)
             if !enabled {
                 clearSharpComparison()
