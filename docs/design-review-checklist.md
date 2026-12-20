@@ -8,7 +8,7 @@ Review the app as someone who already knows it. Keep the next useful action easy
 - Check Albums for wasted opaque space, large clear covers, thin gutters and readable on-image names/counts. Keep selection, hover and context actions intact.
 - Use contextual labels such as Sort when the Albums heading already supplies the object. Check real and mock labels together.
 - Make Settings section headings clearly larger/heavier and indented from their rows. Check the rendered sheet, not just font declarations.
-- Verify persistent dismissals across sheet reopen and app relaunch in an isolated test bundle. Unlock and needed recovery actions must remain.
+- Verify persistent dismissals across sheet reopen and app relaunch in an isolated test bundle. Needed recovery actions must remain.
 - Inspect narrow width, large type, reduced effects and overlay states. Missing evidence is unknown; normal scroll continuation is different from hidden required controls.
 
 Apply these checks on every relevant change, independently of the shared issue ranking. Shared issue keys include repeat-use-expository-overload, album-grid-dead-space and type-hierarchy.

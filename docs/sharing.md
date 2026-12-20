@@ -1,11 +1,9 @@
 <!-- Target audience: humans -->
 # Sharing photos and videos
 
-To add a photo or video to Simple Vision Gallery, use the source app's Share button, choose **Save to Simple Vision Gallery**, then choose **Photos** or **Private Vault**. The extension saves a copy of the file representation supplied by the source app. It does not decode or recompress that file, and it does not change the source item.
+To add a photo or video to Simple Vision Gallery, choose **Save to Simple Vision Gallery** in the source app's Share menu. Choose **Photos** to add the supplied original file to the Photos Library. Choose **Filesystem Gallery** to hand off a copy to Gallery, then choose Pre-Cooked Scenes or another linked folder in the app.
 
-This uses the system Share extension. It does not try to launch or open the Gallery app after saving.
-
-For Private Vault, open Gallery and unlock the vault once after installing the update. Shares are encrypted on this device immediately and appear in the vault when Gallery is open and the vault is unlocked. The source file is not moved to Photos. If a saved share cannot finish importing, it remains encrypted and Gallery shows an error so you can retry.
+Filesystem shares are kept in a private App Group inbox until Gallery imports them. Each completed file is recorded, so a failed import can be retried without duplicating files that already finished. The source app's item stays unchanged.
 
 Photos may ask for permission to add items the first time you save. If access is denied, allow adding photos in Settings and try again. Cancel closes the share sheet without saving.
 

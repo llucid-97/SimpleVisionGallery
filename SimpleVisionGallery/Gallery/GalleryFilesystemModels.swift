@@ -75,10 +75,11 @@ nonisolated final class GalleryFilesystemLease: Sendable {
 }
 
 nonisolated enum GalleryFilesystemError: LocalizedError {
-    case missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
+    case sourceChanged, missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
 
     var errorDescription: String? {
         switch self {
+        case .sourceChanged: "The copy was saved. The original changed or could not be deleted from Photos."
         case .missingAlbum: "This folder album is no longer available."
         case .unavailableAlbum: "The folder is unavailable. Relink it to continue."
         case .accessDenied: "Simple Vision Gallery could not access this folder."
@@ -90,7 +91,7 @@ nonisolated enum GalleryFilesystemError: LocalizedError {
 }
 
 nonisolated enum GalleryFilesystemTransferPolicy {
-    enum Store { case photos, vault, filesystem }
+    enum Store: Equatable { case photos, filesystem }
 
     static func allows(_ kind: GalleryFilesystemMediaKind, from source: Store, to destination: Store) -> Bool {
         switch kind {

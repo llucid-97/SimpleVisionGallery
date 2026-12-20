@@ -10,20 +10,18 @@ struct GalleryAlbum { let id: String; var title = "album"; var virtualScope: Sco
 enum Scope { case photos, unfiled, recycleBin }
 enum GalleryRecycleBin { static func isRecycleBinTitle(_ title: String) -> Bool { false } }
 struct GalleryFilesystemMediaRecord { let id: String }
-struct GalleryVaultRecord { let id: UUID }
 enum GalleryMediaFilter { case all }
 enum GalleryAssetSortMode { case photosOrder }
-enum Action: Equatable { case recycle, permanent, moveToPhotos(destinationID: String?, newName: String?), moveToVault(id: String?, epoch: UUID, sourceAlbumID: String?), removeFromAlbum; func keepsVaultItemHidden(inRecycleBin: Bool) -> Bool { true } }
+enum Action: Equatable { case recycle, permanent, moveToPhotos(destinationID: String?, newName: String?), removeFromAlbum }
 struct GalleryDeleteRequest {
-    enum Target { case photos(String, sourceAlbumID: String?), vault(UUID, epoch: UUID) }
+    enum Target { case photos(String, sourceAlbumID: String?) }
     let target: Target; let action: Action
-    var itemID: String { switch target { case .photos(let id, _): id; case .vault(let id, _): "vault:\(id)" } }
+    var itemID: String { switch target { case .photos(let id, _): id } }
 }
 @MainActor final class GalleryDeleteQueue {
     static let shared = GalleryDeleteQueue()
     var pendingRequests: [GalleryDeleteRequest] = []
     var pendingPhotoAssets: [String: PHAsset] = [:]
-    var pendingVaultIDs = Set<UUID>()
 }
 // INDEX
 // SNAPSHOT
@@ -41,17 +39,13 @@ struct GalleryDeleteRequest {
     var selectedAlbum: GalleryAlbum? = .init(id: "album")
     var assetDisplayOrder: [Int]? = [2, 0, 1]
     var nativeAssetCount: Int { assetDisplayOrder?.count ?? assetFetchResult?.count ?? 0 }
-    var currentVaultPositions: [UUID: Int] = [:]
-    var currentVaultDisplayIndex = GalleryPlaylistIndex(originalCount: 0)
     var currentFilesystemRecords: [GalleryFilesystemMediaRecord] = []
-    var currentVaultRecords: [GalleryVaultRecord] = []
     var isLoadingAlbum = false, isSortingAssets = false
     var viewerSnapshotID = UUID()
     var mediaFilter: GalleryMediaFilter = .all
     var mediaSearchQuery = ""
     var assetSortMode: GalleryAssetSortMode = .photosOrder
     var assetSortAscending = true
-    var vaultShuffleSeed = UUID()
     var albums: [GalleryAlbum] = []
     // MANAGER_METHODS
     func visibleIDs() -> [String] {

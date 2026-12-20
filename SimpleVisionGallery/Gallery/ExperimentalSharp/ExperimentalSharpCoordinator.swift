@@ -198,15 +198,11 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     private struct Source: Hashable {
         let id: String
         let revision: Date?
-        let vaultID: UUID?
-        let inVaultBin: Bool
-        var isPhotos: Bool { vaultID == nil && !id.hasPrefix("filesystem:") }
+        var isPhotos: Bool { !id.hasPrefix("filesystem:") }
 
         init(_ item: GalleryMediaItem) {
             id = item.localIdentifier
             revision = item.modificationDate
-            vaultID = item.vaultRecord?.id
-            inVaultBin = item.vaultRecord.map(GalleryVaultRecycleBin.contains) ?? false
         }
     }
 
@@ -225,7 +221,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     enum CancelReason: Int {
         case unexpected = 0, navigation, inlineSwitch, disappeared, background, disabled
-        case vaultLock, photosRevoked, hidden, vaultChanged, photosChanged
+        case photosRevoked = 7, hidden, photosChanged = 10
     }
 
     private var cancelReason: CancelReason?
@@ -377,26 +373,12 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         PHPhotoLibrary.shared().register(self)
 
         let notifications = NotificationCenter.default
-        notifications.publisher(for: .galleryVaultWillLock).sink { [weak self] _ in
-            self?.invalidate(reason: .vaultLock) { $0.vaultID != nil }
-            self?.unloadAfterPrefetch(preservingForeground: true)
-        }.store(in: &subscriptions)
         notifications.publisher(for: .galleryPhotosAccessDidRevoke).sink { [weak self] _ in
             self?.invalidate(reason: .photosRevoked) { $0.isPhotos }
         }.store(in: &subscriptions)
-        notifications.publisher(for: .galleryVaultDidHideItems)
-            .merge(with: notifications.publisher(for: .galleryFilesystemDidRemoveItems)).sink { [weak self] note in
+        notifications.publisher(for: .galleryFilesystemDidRemoveItems).sink { [weak self] note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
             self?.invalidate(reason: .hidden) { ids.contains($0.id) }
-        }.store(in: &subscriptions)
-        GalleryVaultService.shared.$records.sink { [weak self] records in
-            guard let self else { return }
-            // Only check the bounded set of sources referenced by SHARP.
-            let sources = self.sources.filter { $0.vaultID != nil }
-            guard !sources.isEmpty else { return }
-            let wanted = Set(sources.compactMap(\.vaultID))
-            let live = Set(records.lazy.filter { wanted.contains($0.id) }.map { Source(.vault($0)) })
-            self.invalidate(reason: .vaultChanged) { $0.vaultID != nil && !live.contains($0) }
         }.store(in: &subscriptions)
         notifications.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
             self?.revalidatePhotos()
@@ -1058,7 +1040,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
         status = "Reading photo…"
         do {
-            let image = try await Self.decode(data: GalleryVaultMediaRequest.imageData(item))
+            let image = try await Self.decode(data: GalleryMediaRequest.imageData(item))
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete])
@@ -1153,7 +1135,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 do {
                     let readStart = ContinuousClock.now
                     defer { stages.sourceReadMs = ExperimentalSharpDiagnostics.elapsed(since: readStart) }
-                    data = try await GalleryVaultMediaRequest.imageData(item)
+                    data = try await GalleryMediaRequest.imageData(item)
                 }
                 let decodeStart = ContinuousClock.now
                 defer { stages.imgDecodeMs = ExperimentalSharpDiagnostics.elapsed(since: decodeStart) }
@@ -1333,12 +1315,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func verifyAccess(to source: Source) throws {
-        if let id = source.vaultID {
-            guard GalleryVaultStorage.shared.isUnlocked,
-                  let record = GalleryVaultService.shared.records.first(where: { $0.id == id }),
-                  Source(.vault(record)) == source
-            else { throw GenerationError.sourceUnavailable }
-        } else if source.isPhotos && !Self.visiblePhotos(ids: [source.id]).contains(source) {
+        if source.isPhotos && !Self.visiblePhotos(ids: [source.id]).contains(source) {
             throw GenerationError.sourceUnavailable
         }
     }

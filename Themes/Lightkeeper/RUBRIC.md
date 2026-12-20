@@ -12,7 +12,7 @@ Selected complete pitch: Gallery07b, source`af50d861f7cf5a92fb486ea999a0515e52b7
 | GPT6.1 Terra | 8.066667 | 7.433333 |
 | All9 matched task scores | 8.269444 | 7.863889 |
 
-Opus still preferred Photos on its mean, so unanimity failed.07b was selected as the highest complete-pitch mean at the deadline, not declared a win. The three matched tasks remained Albums, Photos library and the Coastal native viewer. LastLight and the theme sample were parent-only supplements, not extra scores. Settings, Vault, overflow and paired viewing had standalone critiques without invented Photos counterparts.
+Opus still preferred Photos on its mean, so unanimity failed.07b was selected as the highest complete-pitch mean at the deadline, not declared a win. The three matched tasks remained Albums, Photos library and the Coastal native viewer. LastLight and the theme sample were parent-only supplements, not extra scores. Settings, overflow and paired viewing had standalone critiques without invented Photos counterparts.
 
 The maintained score/evidence files are `workspaces/design-overhaul/dashboard/council_scores.jsonl` and `workspaces/design-overhaul/council-07/`. Keep exact revision, fixture, route, raw image and crop metadata with any future review. Do not compare a new render against an old score as if it were re-reviewed.
 
@@ -49,7 +49,7 @@ Use these as checks, not a new unregistered scoring formula:
 
 ## Findings retained at the deadline
 
-Accepted improvements included labelled external navigation, compact actions, brighter search hints, an About footer that remains reachable, clearer Vault risk copy, removal of the redundant native-image matte, native glass that softens room detail, a smaller viewer gap, and More context without raised-media occlusion.
+Accepted improvements included labelled external navigation, compact actions, brighter search hints, an About footer that remains reachable, removal of the redundant native-image matte, native glass that softens room detail, a smaller viewer gap, and More context without raised-media occlusion.
 
 Limits remained: broad dark Albums space, heavy two-row dock/repeated pair chrome, small or icon-only controls, and the Settings scroll-edge fragment. Those are honest critiques, not permission for new design hill-climbing after the cutoff. Settings reachability evidence is a separate parent verification; a still alone cannot prove it. The exported primitives/sample have not been independently awarded the application scores.
 

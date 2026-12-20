@@ -24,7 +24,7 @@ def block(source, marker):
 index = block(viewer, 'nonisolated struct GalleryPlaylistIndex')
 snapshot = block(viewer, 'struct GalleryViewerSnapshot')
 playlist_source = block(viewer, 'fileprivate final class GalleryViewerPlaylist').replace('fileprivate final class', 'final class', 1)
-playlist = playlist_source[:playlist_source.index('    func dropNativeFetch')] + block(playlist_source, '    func displayIndex(forSource') + '\n}'
+playlist = playlist_source[:playlist_source.index('    func displayIndex(forSource')] + block(playlist_source, '    func displayIndex(forSource') + '\n}'
 manager_methods = '\n'.join(block(manager, marker) for marker in [
     '    func viewerIndex(forDisplayIndex', '    private func rebuildPendingDisplayIndexIfNeeded',
     '    private func requestAffectsCurrentGrid', '    func viewerSnapshot()'])

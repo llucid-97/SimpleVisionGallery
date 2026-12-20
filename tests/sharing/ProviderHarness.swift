@@ -63,7 +63,20 @@ enum ProviderHarness {
 
         let unsupported = NSItemProvider(object: NSString(string: "text only"))
         precondition(GalleryShareInput.preferredType(for: unsupported) == nil, "Unsupported text provider was accepted")
-        print("Provider callback harness passed: concrete type, in-callback file copy, bytes/name, missing URL, provider error, unsupported type")
+
+        let inboxRoot = root.appendingPathComponent("ShareInbox", isDirectory: true)
+        try GalleryShareInbox.save([.init(url: source, filename: "fixture.heic", typeIdentifier: UTType.heic.identifier)], in: inboxRoot)
+        guard let batch = try GalleryShareInbox.pendingBatches(in: inboxRoot).first,
+              let inboxItem = batch.items.first else { fatalError("Filesystem share batch was not published") }
+        let inboxBytes = try Data(contentsOf: GalleryShareInbox.file(for: inboxItem, in: batch, root: inboxRoot))
+        precondition(inboxBytes == payload, "Inbox payload bytes changed")
+        try GalleryShareInbox.markImported(inboxItem, in: batch, root: inboxRoot)
+        let reloaded = try GalleryShareInbox.pendingBatches(in: inboxRoot).first
+        precondition(reloaded?.items.first?.imported == true, "Completed item state was not durable")
+        try GalleryShareInbox.remove(batch, in: inboxRoot)
+        let remainingBatches = try GalleryShareInbox.pendingBatches(in: inboxRoot)
+        precondition(remainingBatches.isEmpty, "Consumed batch remained queued")
+        print("Provider and filesystem inbox harness passed: source bytes, names, errors, durable batch publication, progress checkpoint, removal")
     }
 
     private static func provider(type: UTType, result: Result<URL?, Error>, suggestedName: String? = nil, removeAfterCallback: Bool = false) -> NSItemProvider {

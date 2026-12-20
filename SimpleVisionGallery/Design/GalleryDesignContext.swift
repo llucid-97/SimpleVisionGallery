@@ -18,19 +18,17 @@ struct GalleryDesignContext {
     let renameAlbum: (GalleryAlbum) -> Void
     let deleteAlbum: (GalleryAlbum) -> Void
     let toggleVisibility: (GalleryAlbum) -> Void
-    let moveAlbumToVault: (GalleryAlbum) -> Void
-    let restoreAlbumFromVault: (GalleryAlbum) -> Void
     let selectSection: (GalleryLibrarySection) -> Void
     let reorderAlbumID: String?
     let beginReordering: (GalleryAlbum) -> Void
     let cancelReordering: () -> Void
     let reorderAlbum: (String, String, Bool) -> Void
     let showSettings: () -> Void
-    let showVault: () -> Void
     let addFolder: () -> Void
     let importScene: () -> Void
     let relinkFolder: (GalleryAlbum) -> Void
     let removeFolder: (GalleryAlbum) -> Void
+    let createSubfolder: (GalleryAlbum) -> Void
 
     var hasOpenAlbum: Bool { manager.selectedAlbum != nil }
 }
@@ -43,31 +41,23 @@ struct GalleryDesignAlbumActions: View {
             Button("Refresh", systemImage: "arrow.clockwise") {
                 Task { await context.manager.refreshFilesystemAlbum(album) }
             }
+            Button("Create Subfolder…", systemImage: "folder.badge.plus") { context.createSubfolder(album) }
+                .disabled(!folder.isAvailable)
             if folder.isBuiltInPreCooked {
                 Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
             } else {
                 Button("Relink Folder…", systemImage: "link") { context.relinkFolder(album) }
-                Button("Remove Album", systemImage: "folder.badge.minus") { context.removeFolder(album) }
+                Button("Unlink Folder…", systemImage: "folder.badge.minus") { context.removeFolder(album) }
             }
         } else if context.manager.canDeleteAlbum(album) {
             Button("Delete Album…", systemImage: "trash", role: .destructive) { context.deleteAlbum(album) }
-                .disabled(context.manager.isPerformingOperation || GalleryVaultService.shared.isBusy)
+                .disabled(context.manager.isPerformingOperation)
                 .accessibilityIdentifier("gallery-album-delete")
         }
         if album.filesystemAlbum == nil {
             Button("Sort", systemImage: "arrow.up.arrow.down") { context.beginReordering(album) }
         }
-        if context.manager.hasVaultRecords(in: album) {
-            Button("Restore Private Items to Photos", systemImage: "lock.open") {
-                context.restoreAlbumFromVault(album)
-            }
-            .disabled(GalleryVaultService.shared.isBusy)
-        }
         if album.collection != nil {
-            Button("Move Album to Private Vault", systemImage: "lock") {
-                context.moveAlbumToVault(album)
-            }
-            .disabled(context.manager.isPerformingOperation || GalleryVaultService.shared.isBusy)
             Button(context.manager.isAlbumHidden(album) ? "Show Album in List" : "Hide Album from List",
                 systemImage: context.manager.isAlbumHidden(album) ? "eye" : "eye.slash") {
                 context.toggleVisibility(album)

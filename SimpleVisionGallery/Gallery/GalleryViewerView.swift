@@ -66,7 +66,6 @@ struct GalleryViewerWindowRoot: View {
     let value: GalleryViewerWindowValue?
     @ObservedObject private var store = GalleryViewerStore.shared
     @ObservedObject private var windows = GalleryViewerWindows.shared
-    @ObservedObject private var vault = GalleryVaultService.shared
     @Environment(\.openWindow) private var openWindow
     @Environment(\.pushWindow) private var pushWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -77,16 +76,6 @@ struct GalleryViewerWindowRoot: View {
     @State private var moreSessionID: UUID?
     @State private var morePopoverCovered = false
     @State private var moveTarget: GalleryViewerMoveTarget?
-    @State private var pendingVaultMove: GalleryVaultTransferRequest?
-    @State private var vaultTransfer: GalleryVaultTransferRequest?
-    @State private var showingVault = false
-    @State private var vaultSheetCovered = false
-    @State private var vaultMessage: String?
-    @State private var vaultAlbumRetryIDs: [UUID] = []
-
-    private var privacyCovered: Bool {
-        vault.isReviewingAlbumDeletion || vaultTransfer != nil || showingVault || vaultSheetCovered || pendingVaultMove != nil
-    }
     private var paired: Bool { value?.sessionIDs.count == 2 }
     private var paneWidth: CGFloat { paired ? 500 : 700 }
     private var minimumMediaHeight: CGFloat { paired ? 450 : 540 }
@@ -129,12 +118,7 @@ struct GalleryViewerWindowRoot: View {
                                 moveTarget: $moveTarget,
                                 moreSessionID: $moreSessionID,
                                 morePopoverCovered: $morePopoverCovered,
-                                vaultTransfer: $vaultTransfer,
-                                showingVault: $showingVault,
-                                vaultMessage: $vaultMessage,
-                                vaultAlbumRetryIDs: $vaultAlbumRetryIDs,
-                                vaultCovered: privacyCovered || moreSessionID != nil || morePopoverCovered,
-                                privacyCovered: privacyCovered,
+                                moreCovered: moreSessionID != nil || morePopoverCovered,
                                 width: paneWidth,
                                 minimumMediaHeight: minimumMediaHeight,
                                 backingYaw: value.sessionIDs.count == 2
@@ -193,26 +177,11 @@ struct GalleryViewerWindowRoot: View {
                 unavailableView.frame(width: 500, height: 450)
             }
         }
-        .sheet(item: $moveTarget, onDismiss: {
-            if let pending = pendingVaultMove, vault.isUnlocked { vaultTransfer = pending }
-            pendingVaultMove = nil
-        }) { target in
+        .sheet(item: $moveTarget) { target in
             GalleryViewerMoveSheet(sessionID: target.sessionID, assetID: target.assetID,
-                vaultRecordID: target.vaultRecordID, filesystemRecordID: target.filesystemRecordID,
-                sourceAlbumID: target.sourceAlbumID) { request in
-                pendingVaultMove = request
-            }
+                filesystemRecordID: target.filesystemRecordID,
+                sourceAlbumID: target.sourceAlbumID)
         }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked { pendingVaultMove = nil; vaultTransfer = nil }
-        }
-        .sheet(isPresented: $showingVault, onDismiss: { vaultSheetCovered = false }) {
-            GalleryVaultView(resultMessage: $vaultMessage, albumRetryIDs: $vaultAlbumRetryIDs)
-        }
-        .onChange(of: showingVault) { _, showing in
-            if showing { vaultSheetCovered = true }
-        }
-        .modifier(GalleryVaultConfirmation(request: $vaultTransfer, showingVault: $showingVault, resultMessage: $vaultMessage))
         .onReceive(NotificationCenter.default.publisher(for: .galleryViewerAlbumDeleted)) { notification in
             guard let value, let ids = notification.userInfo?["sessionIDs"] as? Set<UUID>,
                   value.sessionIDs.allSatisfy({ ids.contains($0) || store.session($0) == nil }) else { return }
@@ -304,12 +273,7 @@ private struct GalleryViewerPane: View {
     @Binding var moveTarget: GalleryViewerMoveTarget?
     @Binding var moreSessionID: UUID?
     @Binding var morePopoverCovered: Bool
-    @Binding var vaultTransfer: GalleryVaultTransferRequest?
-    @Binding var showingVault: Bool
-    @Binding var vaultMessage: String?
-    @Binding var vaultAlbumRetryIDs: [UUID]
-    let vaultCovered: Bool
-    let privacyCovered: Bool
+    let moreCovered: Bool
     let width: CGFloat
     let minimumMediaHeight: CGFloat
     let backingYaw: Double
@@ -319,7 +283,6 @@ private struct GalleryViewerPane: View {
     let arrange: () -> Void
     let duplicate: () -> Void
     @ObservedObject private var store = GalleryViewerStore.shared
-    @ObservedObject private var vault = GalleryVaultService.shared
     @ObservedObject private var deleteQueue = GalleryDeleteQueue.shared
     @Environment(\.openWindow) private var openWindow
     @State private var media = GalleryViewerMedia()
@@ -367,7 +330,7 @@ private struct GalleryViewerPane: View {
     }
 
     private var inlinePortalAsset: BakedSharpPortal? {
-        guard experimentalSharpViewerEnabled, !vaultCovered,
+        guard experimentalSharpViewerEnabled, !moreCovered,
               session.currentItem?.mediaType == .image,
               session.currentItem?.isSharpScene != true else { return nil }
         return sharp.portalAsset(owner: session.id, photoKey: session.currentItem?.cacheKey)
@@ -380,7 +343,7 @@ private struct GalleryViewerPane: View {
 
     private func wantsInlinePortal(for item: GalleryMediaItem) -> Bool {
         !item.isSharpScene && experimentalSharpViewerEnabled && sharpDisplayActive && scenePhase == .active &&
-            !vaultCovered && item.mediaType == .image && session.currentItem?.cacheKey == item.cacheKey &&
+            !moreCovered && item.mediaType == .image && session.currentItem?.cacheKey == item.cacheKey &&
             sharpERPPhotoKey != item.cacheKey
     }
 
@@ -454,7 +417,7 @@ private struct GalleryViewerPane: View {
     }
 
     private var mediaSurfaceCovered: Bool {
-        moveTarget != nil || pendingDelete != nil || vaultCovered
+        moveTarget != nil || pendingDelete != nil || moreCovered
     }
 
     private var verticalClearance: CGFloat {
@@ -609,23 +572,10 @@ private struct GalleryViewerPane: View {
         .onChange(of: loopVideos, initial: true) { _, enabled in
             media.setVideoLooping(enabled)
         }
-        .onChange(of: moveTarget != nil || pendingDelete != nil || vaultCovered, initial: true) { _, covered in
+        .onChange(of: moveTarget != nil || pendingDelete != nil || moreCovered, initial: true) { _, covered in
             media.setPresentationCovered(covered)
         }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked {
-                if moveTarget?.vaultRecordID != nil { moveTarget = nil }
-                if let target = pendingDelete, case .vault = target.item { pendingDelete = nil }
-                sharing.tearDown()
-                vaultMessage = nil
-                vaultAlbumRetryIDs = []
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultWillLock)) { _ in
-            clearSharpComparison()
-            sharp.closeInlinePortal(owner: session.id)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultDidHideItems)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: .galleryFilesystemDidRemoveItems)) { note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
             if let id = session.currentItem?.localIdentifier, ids.contains(id) {
                 clearSharpComparison()
@@ -682,14 +632,6 @@ private struct GalleryViewerPane: View {
                         pendingDelete = nil
                     },
                     secondaryButton: .cancel())
-            case let .vault(recordID):
-                return Alert(title: Text("Delete permanently from Private Vault Recycle Bin?"),
-                    message: Text("This item will be permanently deleted and cannot be undone."),
-                    primaryButton: .destructive(Text("Delete Permanently")) {
-                        deleteQueue.enqueuePermanentVaultDelete(recordID: recordID, sessionID: target.sessionID)
-                        pendingDelete = nil
-                    },
-                    secondaryButton: .cancel())
             case let .filesystem(record):
                 return Alert(title: Text("Delete this file?"),
                     message: Text("\(record.filename) will be permanently deleted if Trash is unavailable."),
@@ -721,7 +663,6 @@ private struct GalleryViewerPane: View {
             .buttonStyle(.plain)
             .galleryHoverLabel("Open albums")
             .accessibilityIdentifier("gallery-viewer-albums")
-            GalleryVaultSessionButton()
             Button {
                 // Raised native media can cover even an ordinary SwiftUI menu.
                 media.setPresentationCovered(true)
@@ -746,42 +687,6 @@ private struct GalleryViewerPane: View {
                     if let record = session.currentItem?.filesystemRecord {
                         GalleryFilesystemInfoButton(record: record)
                     }
-                    if let asset = session.currentAsset {
-                        Button("Move to Private Vault", systemImage: "lock") {
-                            moreSessionID = nil
-                            vaultTransfer = .queuedItem(asset, destination: nil,
-                                sourceAlbumID: session.sourceAlbumID, sessionID: session.id)
-                        }
-                    }
-                    if let record = session.currentItem?.vaultRecord {
-                        if GalleryVaultRecycleBin.contains(record) {
-                            Button("Put Back", systemImage: "arrow.uturn.backward") {
-                                moreSessionID = nil
-                                performVaultPutBack(recordID: record.id)
-                            }
-                        }
-                        Button("Restore to Photos", systemImage: "lock.open") {
-                            moreSessionID = nil
-                            let id = record.id
-                            showingVault = true
-                            vaultMessage = nil
-                            vaultAlbumRetryIDs = []
-                            Task { @MainActor in
-                                do {
-                                    try await vault.restore(recordID: id)
-                                    vaultMessage = "Restored to Photos."
-                                } catch {
-                                    if vault.isUnlocked {
-                                        vaultMessage = error.localizedDescription
-                                        if let failure = error as? GalleryVaultTransferError,
-                                           case .albumUnavailable = failure { vaultAlbumRetryIDs = [id] }
-                                    }
-                                }
-                            }
-                        }
-                        .disabled(vault.isBusy)
-                    }
-                    Button("Private Vault", systemImage: "lock") { moreSessionID = nil; showingVault = true }
                     Button("Share", systemImage: "square.and.arrow.up") {
                         moreSessionID = nil
                         if let asset = session.currentAsset { sharing.start(assets: [asset]) }
@@ -848,11 +753,11 @@ private struct GalleryViewerPane: View {
 
     @ViewBuilder
     private func mediaStageContent(height: CGFloat) -> some View {
-        if moveTarget != nil || pendingDelete != nil || vaultCovered {
+        if moveTarget != nil || pendingDelete != nil || moreCovered {
             // Only More may retain flat context; privacy and mutation covers always stay blank.
             if GalleryMorePreviewPolicy.canShow(sessionID: session.id, moreSessionID: moreSessionID,
                 previewItemKey: media.menuPreviewKey, currentItemKey: session.currentItem?.cacheKey,
-                privacyCovered: privacyCovered || moveTarget != nil || pendingDelete != nil),
+                privacyCovered: moveTarget != nil || pendingDelete != nil),
                let preview = media.menuPreview {
                 GalleryViewerMenuPreview(image: preview)
             } else { Color.black }
@@ -970,42 +875,25 @@ private struct GalleryViewerPane: View {
                 .accessibilityAddTraits(loopVideos ? .isSelected : [])
             }
 
-            if !isVaultItemInRecycleBin {
-                Button {
-                    if let record = session.currentItem?.vaultRecord {
-                        actionError = nil
-                        media.setPresentationCovered(true)
-                        moveTarget = GalleryViewerMoveTarget(sessionID: session.id,
-                            assetID: session.currentItem?.localIdentifier ?? "vault:\(record.id.uuidString)",
-                            vaultRecordID: record.id, sourceAlbumID: session.sourceAlbumID)
-                    } else if let assetID = session.currentAsset?.localIdentifier {
-                        actionError = nil
-                        // Capture playback intent before dismantling the media surface.
-                        media.setPresentationCovered(true)
-                        moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: assetID,
-                            sourceAlbumID: session.sourceAlbumID)
-                    } else if let record = session.currentItem?.filesystemRecord {
-                        actionError = nil
-                        media.setPresentationCovered(true)
-                        moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: record.id,
-                            filesystemRecordID: record.id, sourceAlbumID: session.sourceAlbumID)
-                    }
-                } label: { Label("Move", systemImage: "arrowshape.turn.up.right") }
-                .disabled(session.currentItem == nil)
-                .accessibilityIdentifier("gallery-viewer-move")
-            }
+            Button {
+                if let assetID = session.currentAsset?.localIdentifier {
+                    actionError = nil
+                    // Capture playback intent before dismantling the media surface.
+                    media.setPresentationCovered(true)
+                    moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: assetID,
+                        sourceAlbumID: session.sourceAlbumID)
+                } else if let record = session.currentItem?.filesystemRecord {
+                    actionError = nil
+                    media.setPresentationCovered(true)
+                    moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: record.id,
+                        filesystemRecordID: record.id, sourceAlbumID: session.sourceAlbumID)
+                }
+            } label: { Label("Move", systemImage: "arrowshape.turn.up.right") }
+            .disabled(session.currentItem == nil)
+            .accessibilityIdentifier("gallery-viewer-move")
 
             Button {
                 actionError = nil
-                if let record = session.currentItem?.vaultRecord {
-                    if GalleryVaultRecycleBin.contains(record) {
-                        media.setPresentationCovered(true)
-                        pendingDelete = GalleryViewerDeleteTarget(item: .vault(record.id), sessionID: session.id)
-                    } else {
-                        deleteQueue.enqueueVaultRecycle(recordID: record.id, sessionID: session.id)
-                    }
-                    return
-                }
                 if let record = session.currentItem?.filesystemRecord {
                     media.setPresentationCovered(true)
                     pendingDelete = GalleryViewerDeleteTarget(item: .filesystem(record), sessionID: session.id)
@@ -1020,13 +908,13 @@ private struct GalleryViewerPane: View {
                 }
                 deleteQueue.enqueueRecycle(item: item, sourceAlbumID: session.sourceAlbumID, sessionID: session.id)
             } label: {
-                Label(isFilesystemItem ? "Delete File" : (isPermanentDelete ? "Delete Permanently" : "Move to Recycle Bin"),
-                    systemImage: isFilesystemItem ? "trash" : (isPermanentDelete ? "trash.slash" : "trash"))
+                Label(isFilesystemItem ? "Delete File" : (isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin"),
+                    systemImage: isFilesystemItem ? "trash" : (isInRecycleBin ? "trash.slash" : "trash"))
             }
             .disabled(session.currentItem == nil)
-            .accessibilityLabel(isFilesystemItem ? "Delete File" : (isPermanentDelete ? "Delete Permanently" : "Move to Recycle Bin"))
+            .accessibilityLabel(isFilesystemItem ? "Delete File" : (isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin"))
             .accessibilityIdentifier("gallery-viewer-recycle")
-            .accessibilityHint(isFilesystemItem ? "Moves this file to Trash after confirmation." : (isPermanentDelete ? "Permanently deletes this item after confirmation." : "Moves this item to the Recycle Bin."))
+            .accessibilityHint(isFilesystemItem ? "Moves this file to Trash after confirmation." : (isInRecycleBin ? "Permanently deletes this item after confirmation." : "Moves this item to the Recycle Bin."))
 
             Button {
                 actionError = nil
@@ -1078,7 +966,7 @@ private struct GalleryViewerPane: View {
     }
 
     private func startSharp(_ mode: SplatViewingMode, preset: ERP180RigPreset = .standard) {
-        guard let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !vaultCovered else { return }
+        guard let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !moreCovered else { return }
         clearSharpComparison()
         if mode == .portal {
             sharpERPPhotoKey = nil
@@ -1104,7 +992,7 @@ private struct GalleryViewerPane: View {
         if activeSharpComparisonKey != nil {
             clearSharpComparison()
         } else if let token = sharp.presentationToken,
-                  let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !vaultCovered,
+                  let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !moreCovered,
                   sharp.controls(owner: session.id, photoKey: item.cacheKey) != nil {
             sharpComparisonKey = GallerySharpComparisonKey(presentationToken: token, photoKey: item.cacheKey)
         }
@@ -1117,16 +1005,7 @@ private struct GalleryViewerPane: View {
         sharp.endComparison(owner: session.id, media: media)
     }
 
-    private var isVaultItem: Bool { session.currentItem?.vaultRecord != nil }
     private var isFilesystemItem: Bool { session.currentItem?.filesystemRecord != nil }
-    private var isVaultItemInRecycleBin: Bool {
-        session.currentItem?.vaultRecord.map(GalleryVaultRecycleBin.contains) ?? false
-    }
-    private var isPermanentDelete: Bool { isVaultItem ? isVaultItemInRecycleBin : isInRecycleBin }
-
-    private func performVaultPutBack(recordID: UUID) {
-        deleteQueue.enqueueVaultPutBack(recordID: recordID, sessionID: session.id)
-    }
 }
 
 private struct GallerySharpControlBar: View {
@@ -1282,7 +1161,6 @@ private struct GallerySharpControlBar: View {
 private struct GalleryViewerMoveTarget: Identifiable {
     let sessionID: UUID
     let assetID: String
-    var vaultRecordID: UUID? = nil
     var filesystemRecordID: String? = nil
     var sourceAlbumID: String? = nil
     var id: String { "\(sessionID.uuidString):\(assetID)" }
@@ -1292,7 +1170,6 @@ private struct GalleryViewerMoveTarget: Identifiable {
 private struct GalleryViewerDeleteTarget: Identifiable {
     enum Item {
         case photos(PHAsset)
-        case vault(UUID)
         case filesystem(GalleryFilesystemMediaRecord)
     }
     let item: Item
@@ -1301,7 +1178,6 @@ private struct GalleryViewerDeleteTarget: Identifiable {
     var id: String {
         switch item {
         case let .photos(asset): asset.localIdentifier
-        case let .vault(id): "vault:\(id.uuidString)"
         case let .filesystem(record): record.id
         }
     }
@@ -1310,26 +1186,18 @@ private struct GalleryViewerDeleteTarget: Identifiable {
 private struct GalleryViewerMoveSheet: View {
     let sessionID: UUID
     let assetID: String
-    let vaultRecordID: UUID?
     let filesystemRecordID: String?
     let sourceAlbumID: String?
-    let moveToVault: (GalleryVaultTransferRequest) -> Void
     @ObservedObject private var store = GalleryViewerStore.shared
-    @ObservedObject private var albumEmptiness = GalleryVirtualLibraryIndex.shared
-    @ObservedObject private var vault = GalleryVaultService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var copyMode = false
-    @State private var vaultAlbums = false
-    @State private var vaultDestinations: [GalleryVaultAlbum] = []
     @State private var newAlbumName = ""
     @State private var error: String?
 
     private var availableAlbums: [GalleryAlbum] {
-        store.albums.filter { vault.isUnlocked || $0.visibleWithLockedVault(emptyAlbumIDs: albumEmptiness.emptyAlbumIDs) }
+        store.albums
     }
-
-    private var showingVaultDestinations: Bool { vaultAlbums }
 
     private var destinations: [GalleryAlbum] {
         let recentIDs = Set(query.isEmpty ? recentDestinations.map(\.id) : [])
@@ -1354,42 +1222,34 @@ private struct GalleryViewerMoveSheet: View {
             }
     }
 
-    private var recentVaultDestinations: [GalleryVaultAlbum] {
-        GalleryMoveHistory.shared.recentVaultAlbums(from: vaultDestinations, excluding: sourceAlbumID)
-    }
-
     var body: some View {
         NavigationStack {
             List {
-                GalleryVaultAlbumsToggle(isOn: $vaultAlbums)
-                    .disabled(store.session(sessionID)?.currentItem?.isSharpScene == true)
                 if store.session(sessionID)?.currentItem?.isSharpScene == true {
                     Text("SHARP scenes can only move or copy between filesystem albums.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Toggle("Copy", isOn: $copyMode)
-                Section(showingVaultDestinations ? "Create a Private Vault album" : "Create an album") {
-                    TextField("Album name", text: $newAlbumName)
-                    Button(copyMode ? "Create and Copy" : "Create and Move") {
-                        let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if showingVaultDestinations {
-                            chooseVaultAlbum(vaultDestinations.first { $0.title == name }
-                                ?? GalleryVaultAlbum(id: "vault-album:" + UUID().uuidString, title: name, position: nil))
-                        } else if copyMode || filesystemRecordID != nil || vaultRecordID != nil {
-                            Task {
-                                do { chooseAlbum(try await GalleryFilesystemTransfer.createPhotosAlbum(named: name)) }
-                                catch { self.error = error.localizedDescription }
+                if store.session(sessionID)?.currentItem?.isSharpScene != true {
+                    Section("Create a Photos album") {
+                        TextField("Album name", text: $newAlbumName)
+                        Button(copyMode ? "Create and Copy" : "Create and Move") {
+                            let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if copyMode || filesystemRecordID != nil {
+                                Task {
+                                    do { chooseAlbum(try await GalleryFilesystemTransfer.createPhotosAlbum(named: name)) }
+                                    catch { self.error = error.localizedDescription }
+                                }
+                            } else {
+                                queueMove(.moveToPhotos(destinationID: nil, newName: name))
                             }
-                        } else {
-                            queueMove(.moveToPhotos(destinationID: nil, newName: name))
                         }
+                        .accessibilityIdentifier("gallery-viewer-create-album")
+                        .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || GalleryRecycleBin.isRecycleBinTitle(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)))
                     }
-                    .accessibilityIdentifier("gallery-viewer-create-vault-album")
-                    .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || GalleryRecycleBin.isRecycleBinTitle(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)))
-                    .disabled(store.session(sessionID)?.currentItem?.isSharpScene == true)
                 }
-                if !showingVaultDestinations, query.isEmpty, !recentDestinations.isEmpty {
+                if query.isEmpty, !recentDestinations.isEmpty {
                     Section("Recent destinations") {
                         ForEach(recentDestinations) { album in
                             Button(album.title) {
@@ -1398,40 +1258,20 @@ private struct GalleryViewerMoveSheet: View {
                         }
                     }
                 }
-                if showingVaultDestinations, query.isEmpty, !recentVaultDestinations.isEmpty {
-                    Section("Recent destinations") {
-                        ForEach(recentVaultDestinations, id: \.id) { album in
-                            Button { chooseVaultAlbum(album) } label: { Label(album.title, systemImage: "lock.fill") }
-                        }
-                    }
-                }
                 Section(copyMode ? "Copy to album" : "Move to album") {
-                    if showingVaultDestinations {
-                        if vault.isUnlocked {
-                            ForEach(vaultDestinations.filter { album in
-                                album.id != sourceAlbumID && (query.isEmpty ? !recentVaultDestinations.contains(where: { $0.id == album.id }) : album.title.localizedStandardContains(query))
-                            }, id: \.id) { album in
-                                Button { chooseVaultAlbum(album) } label: { Label(album.title, systemImage: "lock.fill") }
-                                    .accessibilityIdentifier("gallery-viewer-move-vault-destination-" + album.id)
-                            }
-                            if vaultDestinations.isEmpty { Text("Create a Private Vault album above.") }
-                        } else {
-                            Text("Unlock Private Vault to choose a destination.")
-                        }
-                    } else { ForEach(destinations) { album in
-                        Button(album.title) {
-                            chooseAlbum(album)
+                    ForEach(destinations) { album in
+                        Button { chooseAlbum(album) } label: {
+                            Label(album.title, systemImage: album.filesystemAlbum == nil ? "rectangle.stack" : "folder")
                         }
                     }
                 }
-                }
-                if !showingVaultDestinations, !copyMode, canRemoveFromSource { Section("Current album") {
-                    Button("Remove from Album", systemImage: "minus.circle") {
-                        queueMove(.removeFromAlbum)
+                if !copyMode, canRemoveFromSource {
+                    Section("Current album") {
+                        Button("Remove from Album", systemImage: "minus.circle") {
+                            queueMove(.removeFromAlbum)
+                        }
+                        .accessibilityIdentifier("gallery-viewer-remove-from-album")
                     }
-                    .disabled(!canRemoveFromSource)
-                    .accessibilityIdentifier("gallery-viewer-remove-from-album")
-                }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -1443,39 +1283,6 @@ private struct GalleryViewerMoveSheet: View {
         }
         .frame(width: 500, height: 550)
         .task { await store.refreshAlbums() }
-        .task(id: vault.isUnlocked) {
-            guard vault.isUnlocked else { return }
-            let destinations = await vault.albumDestinations()
-            guard vault.isUnlocked, !Task.isCancelled else { return }
-            vaultDestinations = destinations
-        }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked { vaultDestinations = []; vaultAlbums = false; query = ""; newAlbumName = ""; error = nil }
-        }
-    }
-
-    private func chooseVaultAlbum(_ album: GalleryVaultAlbum) {
-        guard vault.isUnlocked else { return }
-        if let item = store.session(sessionID)?.currentItem, item.localIdentifier == assetID,
-           item.filesystemRecord != nil || copyMode {
-            let copying = copyMode
-            let epoch = vault.authEpoch
-            store.enqueueFileTransfer(item, copying: copying) {
-                guard GalleryVaultService.shared.authEpoch == epoch else { throw GalleryVaultTransferError.locked }
-                if copying { try await GalleryFilesystemTransfer.copy(item: item, to: album) }
-                else { try await GalleryFilesystemTransfer.move(item: item, to: album) }
-            }
-            dismiss()
-            return
-        }
-        if vaultRecordID != nil {
-            queueMove(.moveToVault(id: album.id, epoch: vault.authEpoch, sourceAlbumID: sourceAlbumID), vaultDestination: album)
-            return
-        }
-        guard let session = store.session(sessionID),
-              let asset = session.currentAsset, asset.localIdentifier == assetID else { return }
-        moveToVault(.queuedItem(asset, destination: album, sourceAlbumID: sourceAlbumID, sessionID: sessionID))
-        dismiss()
     }
 
     private func chooseAlbum(_ album: GalleryAlbum) {
@@ -1483,7 +1290,7 @@ private struct GalleryViewerMoveSheet: View {
             error = "This item is no longer available."
             return
         }
-        if item.filesystemRecord != nil || item.vaultRecord != nil || album.filesystemAlbum != nil || copyMode {
+        if item.filesystemRecord != nil || album.filesystemAlbum != nil || copyMode {
             let copying = copyMode
             store.enqueueFileTransfer(item, copying: copying) {
                 if copying { try await GalleryFilesystemTransfer.copy(item: item, to: album) }
@@ -1495,12 +1302,12 @@ private struct GalleryViewerMoveSheet: View {
         queueMove(.moveToPhotos(destinationID: album.id, newName: nil))
     }
 
-    private func queueMove(_ action: GalleryDeleteAction, vaultDestination: GalleryVaultAlbum? = nil) {
+    private func queueMove(_ action: GalleryDeleteAction) {
         guard let item = store.session(sessionID)?.currentItem, item.localIdentifier == assetID else {
             error = "This item is no longer available."
             return
         }
-        GalleryDeleteQueue.shared.enqueueMove(item: item, sourceAlbumID: sourceAlbumID, sessionID: sessionID, action: action, vaultDestination: vaultDestination)
+        GalleryDeleteQueue.shared.enqueueMove(item: item, sourceAlbumID: sourceAlbumID, sessionID: sessionID, action: action)
         dismiss()
     }
 

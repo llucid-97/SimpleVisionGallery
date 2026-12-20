@@ -2,11 +2,9 @@
 from pathlib import Path
 import os, subprocess, sys, time, json, signal
 here=Path(__file__).resolve().parent
-fixture=here/'fixture'; derived=here/'DerivedData'; sim=os.environ['GALLERY_SIMULATOR_UDID']
+fixture=here/'fixture'; derived=Path(os.environ.get('GALLERY_EXISTING_DERIVED_DATA', here/'DerivedData')); sim=os.environ['GALLERY_SIMULATOR_UDID']
 bundle=os.environ['GALLERY_GENERATED_TEST_BUNDLE']
 booted=False
-permission_job=None
-permission_log=None
 
 def run(args, timeout=120, **kw): return subprocess.run(args,check=True,text=True,capture_output=True,timeout=timeout,**kw)
 def stop(sig, frame): raise SystemExit(128+sig)
@@ -46,13 +44,6 @@ try:
   time.sleep(.25)
  else: raise TimeoutError('fixture deadline')
 finally:
- if permission_job is not None:
-  if permission_job.poll() is None:
-   import os
-   os.killpg(permission_job.pid, signal.SIGTERM)
-   try: permission_job.wait(timeout=20)
-   except subprocess.TimeoutExpired: os.killpg(permission_job.pid, signal.SIGKILL); permission_job.wait(timeout=10)
-  if permission_log is not None: permission_log.close()
  if booted:
   p=subprocess.run(['xcrun','simctl','shutdown',sim],capture_output=True,text=True,timeout=60)
   print('OWNED_SIMULATOR_SHUTDOWN '+str(p.returncode),flush=True)

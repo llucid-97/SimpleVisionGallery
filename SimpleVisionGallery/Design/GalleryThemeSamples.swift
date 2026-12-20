@@ -37,7 +37,6 @@ struct GalleryThemeSamples: View {
                     Label("Rename Album", systemImage: "pencil")
                     Divider()
                     Label("Hide Album from List", systemImage: "eye.slash")
-                    Label("Move to Private Vault", systemImage: "lock")
                 }
                 .padding(26).galleryLightBackdrop(cornerRadius: 24)
             }

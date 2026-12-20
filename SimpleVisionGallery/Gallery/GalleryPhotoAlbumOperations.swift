@@ -1,4 +1,25 @@
+import Foundation
 @preconcurrency import Photos
+
+nonisolated struct GalleryAlbumDeletionPlan: Identifiable, Sendable {
+    let id = UUID()
+    let albumID: String
+    let title: String
+    let photoIDs: [String]
+    let sharedPhotoCount: Int
+}
+
+private nonisolated enum GalleryAlbumDeletionError: LocalizedError {
+    case changed, notDeletable, accessRequired
+
+    var errorDescription: String? {
+        switch self {
+        case .changed: "The album changed. Review its current items before deleting it."
+        case .notDeletable: "This album cannot be deleted."
+        case .accessRequired: "Allow full Photos access before deleting an album."
+        }
+    }
+}
 
 /// Shared PhotoKit handling for the app-owned ordinary album named Recycle Bin.
 @MainActor
@@ -46,8 +67,17 @@ enum GalleryRecycleBin {
         }.value
     }
 
-    nonisolated static func albumExists(id: String) -> Bool {
-        PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject != nil
+    static func prepareAlbumDeletion(_ album: GalleryAlbum) async throws -> GalleryAlbumDeletionPlan {
+        guard album.virtualScope == nil, !isRecycleBin(album), album.collection?.canPerform(.delete) == true
+        else { throw GalleryAlbumDeletionError.notDeletable }
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
+        else { throw GalleryAlbumDeletionError.accessRequired }
+        let id = album.id
+        guard let snapshot = try await Task.detached(priority: .userInitiated, operation: {
+            try albumDeletionSnapshot(id: id)
+        }).value else { throw GalleryAlbumDeletionError.changed }
+        return GalleryAlbumDeletionPlan(albumID: id, title: album.title, photoIDs: snapshot.ids,
+                                        sharedPhotoCount: snapshot.shared)
     }
 
     nonisolated static func albumDeletionSnapshot(id: String) throws -> (ids: [String], shared: Int)? {
@@ -105,6 +135,7 @@ enum GalleryRecycleBin {
             }
             guard staged else { throw GalleryAlbumDeletionError.changed }
         }.value
+        NotificationCenter.default.post(name: .galleryAlbumWasDeleted, object: nil, userInfo: ["albumID": plan.albumID])
     }
 
     private nonisolated static func performMove(_ assets: [PHAsset], from source: PHAssetCollection?) async throws -> String {

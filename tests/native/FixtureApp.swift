@@ -3,7 +3,6 @@ import SwiftUI
 import Combine
 import Photos
 import UIKit
-import LocalAuthentication
 import QuartzCore
 
 /// Hosts generated fixture windows so native viewer transitions can be exercised without real media.
@@ -11,9 +10,6 @@ import QuartzCore
     init() {
         try? Data("core-contracts-generated-v1".utf8).write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("auto-build.txt"), options: .atomic)
         _ = DeleteFrameProbe.shared
-        // Prime the Simulator's LocalAuthentication service before test-only biometric enrollment.
-        try? Data("ready".utf8).write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("measurement-auth-ready.txt"))
     }
     var body: some Scene {
         WindowGroup { MeasurementPanel().frame(width: 780, height: 620).task { await NativeAutoTimings.shared.run() } }
@@ -112,58 +108,11 @@ import QuartzCore
     static let shared = MeasurementState()
     @Published var status = "Ready" { didSet { measurementStep(status) } }
     let manager = GalleryManager()
-    let vault = GalleryVaultService.shared
-    let storage = GalleryVaultStorage.shared
     let store = GalleryViewerStore.shared
     var photoSessionID: UUID?
     var photoCollectionID: String?
-    var vaultSessionIDs: [UUID] = []
 
     var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
-
-    func unlock() {
-        status = "Unlocking"
-        Task {
-            do { try await vault.proofUnlockGeneratedRecords(); status = "Unlocked" }
-            catch { status = "UnlockFailed" }
-        }
-    }
-
-    /// Seeds encrypted generated records and refreshes the manager to exercise large vaults.
-    func seedVault(_ count: Int, offset: Int = 0) {
-        status = "SeedingVault-\(count)"
-        Task {
-            do {
-                try storage.proofSeedRecords(count, offset: offset, previewData: GeneratedFixture.sampleJPEG)
-                vault.proofPublishGeneratedRecords()
-                await manager.loadAlbums()
-                status = "VaultSeeded-\(storage.records.count)"
-            } catch { status = "VaultSeedFailed" }
-        }
-    }
-
-    /// Opens a vault playlist, optionally in two sessions, to measure real viewer updates.
-    func openVaultViewer(caseLabel: String, duplicate: Bool = false) {
-        status = "OpeningVault-\(caseLabel)"
-        // Run setup asynchronously so album loading finishes before the session attaches.
-        Task {
-            await manager.loadAlbums()
-            guard let album = manager.albums.first(where: { $0.id == GeneratedFixture.albumID }) else {
-                status = "VaultAlbumMissing"; return
-            }
-            await manager.openAlbum(album)
-            guard let snapshot = manager.viewerSnapshot(), snapshot.count > 1,
-                  let first = store.createSession(from: manager, at: snapshot.nativeCount) else {
-                status = "VaultViewerMissing"; return
-            }
-            vaultSessionIDs = [first]
-            if duplicate, let second = store.duplicateSession(first) { vaultSessionIDs.append(second) }
-            DeleteFrameProbe.shared.arm(caseLabel)
-            let value = GalleryViewerWindows.shared.makeWindow(sessionIDs: vaultSessionIDs)
-            open(value)
-            status = "ViewerOpen-\(caseLabel)"
-        }
-    }
 
     /// Creates generated PhotoKit assets in a dedicated album for native library tests.
     func seedPhotos(_ count: Int = 1000) {
@@ -239,8 +188,6 @@ import QuartzCore
 }
 
 private enum GeneratedFixture {
-    static let albumID = "vault-album:generated-measurement"
-    static let albumTitle = "Generated Measurement Vault"
     static let photosTitle = "Generated Auto Photos " + UUID().uuidString
     static let sampleJPEG = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).jpegData(withCompressionQuality: 0.8) { context in
         UIColor.orange.setFill()
@@ -262,11 +209,6 @@ struct MeasurementPanel: View {
         VStack(spacing: 12) {
             Text(state.status).accessibilityIdentifier("measurement-status")
             Text(probe.result).accessibilityIdentifier("measurement-result")
-            Button("Unlock Generated Vault") { state.unlock() }.accessibilityIdentifier("measurement-unlock")
-            Button("Seed 1,000 Vault Records") { state.seedVault(1000) }.accessibilityIdentifier("measurement-seed-1000")
-            Button("Add 9,000 Vault Records") { state.seedVault(9000, offset: 1000) }.accessibilityIdentifier("measurement-add-9000")
-            Button("Open 1,000 Vault Viewer") { state.openVaultViewer(caseLabel: "vault-1000") }.accessibilityIdentifier("measurement-open-vault-1000")
-            Button("Open 10,000 Vault Viewer") { state.openVaultViewer(caseLabel: "vault-10000") }.accessibilityIdentifier("measurement-open-vault-10000")
             Button("Seed 1,000 Photos Items") { state.seedPhotos() }.accessibilityIdentifier("measurement-seed-photos")
             Button("Open Photos Viewer") { state.openPhotosViewer() }.accessibilityIdentifier("measurement-open-photos")
         }.padding()

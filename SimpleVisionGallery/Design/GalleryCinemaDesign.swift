@@ -7,7 +7,6 @@ struct GalleryCinemaDesign: View {
     #if DEBUG
     var startsAtBottom = false
     #endif
-    @ObservedObject private var vault = GalleryVaultService.shared
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -66,10 +65,9 @@ struct GalleryCinemaDesign: View {
                     .padding(.horizontal, 16).padding(.vertical, 10)
                 ornamentNavigation("Albums", symbol: "square.grid.2x2", selected: context.manager.librarySection == .albums || context.manager.librarySection == .unfiled) { context.selectSection(.albums) }
                 ornamentNavigation("Photos", symbol: "photo.on.rectangle", selected: context.manager.librarySection == .photos) { context.selectSection(.photos) }
+                ornamentNavigation("Folders", symbol: "folder", selected: context.manager.librarySection == .folders) { context.selectSection(.folders) }
                 ornamentNavigation("Recycle Bin", symbol: "trash", selected: context.manager.librarySection == .recycleBin) { context.selectSection(.recycleBin) }
                 Divider().padding(.horizontal, 12)
-                ornamentNavigation("Private Vault", symbol: "lock", selected: false, action: context.showVault)
-                filesystemMenu(expanded: true)
                 ornamentNavigation("Settings", symbol: "gearshape", selected: false, action: context.showSettings)
             }
             .padding(12).frame(width: 190)
@@ -152,20 +150,9 @@ struct GalleryCinemaDesign: View {
 
             sectionButton(.albums, symbol: "square.grid.2x2.fill", title: "Albums")
             sectionButton(.photos, symbol: "photo.on.rectangle", title: "Photos")
+            sectionButton(.folders, symbol: "folder", title: "Folders")
             sectionButton(.recycleBin, symbol: "trash", title: "Recycle Bin")
 
-            filesystemMenu(expanded: sidebarExpanded)
-            if !vault.isUnlocked {
-                Button(action: context.showVault) {
-                    railItem(symbol: "lock", title: "Private Vault", selected: false)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(CinemaPalette.secondaryText)
-                .help("Private Vault")
-                .accessibilityLabel("Private Vault")
-                .accessibilityIdentifier("gallery-private-vault")
-                .hoverEffect(.highlight)
-            }
 
             Spacer(minLength: 12)
             Button(action: context.showSettings) {
@@ -221,31 +208,6 @@ struct GalleryCinemaDesign: View {
         .contentShape([.interaction, .hoverEffect], RoundedRectangle(cornerRadius: 15))
     }
 
-    private func filesystemMenu(expanded: Bool) -> some View {
-        Menu {
-            Button("Add Folder…", systemImage: "folder.badge.plus", action: context.addFolder)
-            Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
-            Divider()
-            ForEach(context.manager.albums.filter { $0.filesystemAlbum != nil }) { album in
-                Button {
-                    openFolder(album)
-                } label: {
-                    Label(album.title, systemImage: album.filesystemAlbum?.isAvailable == true ? "folder" : "link.badge.plus")
-                }
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "folder").frame(width: 28)
-                if expanded { Text("Filesystem").lineLimit(1).minimumScaleFactor(0.85) }
-            }
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: expanded ? .leading : .center)
-            .padding(.horizontal, expanded ? 12 : 0)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Filesystem")
-        .hoverEffect(.highlight)
-    }
-
     private func openFolder(_ album: GalleryAlbum) {
         if album.filesystemAlbum?.isAvailable == false { context.relinkFolder(album) }
         else { context.openAlbum(album) }
@@ -254,7 +216,7 @@ struct GalleryCinemaDesign: View {
     private var folderSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Filesystem", systemImage: "folder").font(.headline)
+                Label("Folders", systemImage: "folder").font(.headline)
                 Spacer()
                 Button("Add Folder…", systemImage: "plus", action: context.addFolder)
                 Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
@@ -263,7 +225,12 @@ struct GalleryCinemaDesign: View {
                 ForEach(context.albums.filter { $0.filesystemAlbum != nil }) { album in
                     Button { openFolder(album) } label: {
                         HStack {
-                            Image(systemName: album.filesystemAlbum?.isBuiltInPreCooked == true ? "cube" : "folder")
+                            if album.filesystemAlbum?.isAvailable == true {
+                                context.cover(album).frame(width: 54, height: 54)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            } else {
+                                Image(systemName: "folder.badge.questionmark")
+                            }
                             VStack(alignment: .leading) {
                                 Text(album.title).lineLimit(1)
                                 if album.filesystemAlbum?.isAvailable == false {
@@ -287,7 +254,7 @@ struct GalleryCinemaDesign: View {
         VStack(alignment: .leading, spacing: 22) {
             if showsHeader {
             HStack(alignment: .firstTextBaseline) {
-                Text("Albums").font(.system(size: 32, weight: .semibold))
+                Text(context.manager.librarySection == .folders ? "Folders" : "Albums").font(.system(size: 32, weight: .semibold))
                 Spacer()
                 collectionCount
             }
@@ -301,11 +268,11 @@ struct GalleryCinemaDesign: View {
 
             if context.manager.isLoadingAlbums && context.albums.isEmpty {
                 loadingState
-            } else if context.albums.isEmpty {
+            } else if context.albums.isEmpty && context.manager.librarySection != .folders {
                 emptyState
             } else {
                 ScrollView {
-                    if context.albums.contains(where: { $0.filesystemAlbum != nil }) { folderSection }
+                    if context.manager.librarySection == .folders { folderSection }
                     LazyVGrid(
                         columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top),
                             count: dynamicTypeSize.isAccessibilitySize ? 1 : (width < 1100 ? 2 : 3)),

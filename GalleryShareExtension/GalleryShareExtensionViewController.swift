@@ -4,10 +4,9 @@ import UIKit
 @MainActor
 final class GalleryShareExtensionViewController: UIViewController {
     private let status = UILabel()
-    private let destination = UISegmentedControl(items: ["Photos", "Private Vault"])
+    private let destination = UISegmentedControl(items: ["Photos", "Filesystem Gallery"])
     private let destinationDetail = UILabel()
-    private var vaultPublicKey: Data?
-    private var didSaveVault = false
+    private var didQueueFilesystemItems = false
     private let saveButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
     private var staged: [StagedShare] = []
@@ -89,14 +88,6 @@ final class GalleryShareExtensionViewController: UIViewController {
             stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -56)
         ])
         updateDestination()
-        Task {
-            vaultPublicKey = try? await Task.detached(priority: .utility) {
-                try GalleryVaultInbox.availablePublicKey()
-            }.value
-            guard !isDismissed else { return }
-            updateDestination()
-        }
-
         prepareTask = Task { await prepareSharedItems() }
     }
 
@@ -153,13 +144,11 @@ final class GalleryShareExtensionViewController: UIViewController {
     @objc private func destinationChanged() { updateDestination() }
 
     private func updateDestination() {
-        let vault = destination.selectedSegmentIndex == 1
-        saveButton.configuration?.title = vault ? "Save to Private Vault" : "Save to Photos"
-        destinationDetail.isHidden = !vault
-        destinationDetail.text = vaultPublicKey == nil
-            ? "Open Gallery and unlock Private Vault once to enable sharing to it. Then share these items again."
-            : "Encrypted on this device. Open Gallery and unlock Private Vault to finish importing."
-        saveButton.isEnabled = !staged.isEmpty && !isSaving && saveTask == nil && (!vault || vaultPublicKey != nil) && !didSaveVault
+        let filesystem = destination.selectedSegmentIndex == 1
+        saveButton.configuration?.title = filesystem ? "Choose Folder in Gallery" : "Save to Photos"
+        destinationDetail.isHidden = !filesystem
+        destinationDetail.text = "Gallery will open the shared items and let you choose Pre-Cooked Scenes or any linked folder."
+        saveButton.isEnabled = !staged.isEmpty && !isSaving && saveTask == nil && !didQueueFilesystemItems
     }
 
     @objc private func save() {
@@ -168,32 +157,29 @@ final class GalleryShareExtensionViewController: UIViewController {
         destination.isEnabled = false
         status.textColor = .secondaryLabel
         if destination.selectedSegmentIndex == 1 {
-            guard vaultPublicKey != nil else { destination.isEnabled = true; updateDestination(); return }
             isSaving = true
             cancelButton.isEnabled = false
-            status.text = "Encrypting \(itemCount(staged.count)) for Private Vault…"
-            saveTask = Task { await saveToVault() }
+            status.text = "Sending \(itemCount(staged.count)) to Gallery…"
+            saveTask = Task { await saveToFilesystemGallery() }
         } else {
             status.text = "Requesting Photos permission…"
             saveTask = Task { await saveToPhotos() }
         }
     }
 
-    private func saveToVault() async {
-        let inputs = staged.map { GalleryVaultInbox.Input(url: $0.url, filename: $0.filename, typeIdentifier: $0.type.identifier) }
+    private func saveToFilesystemGallery() async {
         do {
-            let synced = try await Task.detached(priority: .userInitiated) { try await GalleryVaultInbox.save(items: inputs) }.value
+            let inputs = staged.map { GalleryShareInbox.Input(url: $0.url, filename: $0.filename, typeIdentifier: $0.type.identifier) }
+            try await Task.detached(priority: .userInitiated) { try GalleryShareInbox.save(inputs) }.value
             cleanStaging()
             saveTask = nil
             isSaving = false
-            didSaveVault = true
-            status.text = "Saved for Private Vault"
+            didQueueFilesystemItems = true
+            status.text = "Ready to choose a filesystem gallery"
             destination.isEnabled = false
             destinationDetail.isHidden = false
-            destinationDetail.text = synced
-                ? "Open Gallery and unlock Private Vault to finish importing."
-                : "The files were encrypted, but the final storage sync was not confirmed. Keep the originals until Gallery finishes importing."
-            cancelButton.setTitle("Done", for: .normal)
+            destinationDetail.text = "Open Gallery to choose a destination and finish importing."
+            cancelButton.setTitle("Close", for: .normal)
             cancelButton.isEnabled = true
             saveButton.isHidden = true
         } catch {
@@ -202,7 +188,7 @@ final class GalleryShareExtensionViewController: UIViewController {
             destination.isEnabled = true
             cancelButton.isEnabled = true
             status.textColor = .systemRed
-            status.text = "Could not save for Private Vault: \(error.localizedDescription)"
+            status.text = "Could not send items to Gallery: \(error.localizedDescription)"
             updateDestination()
         }
     }
@@ -260,7 +246,7 @@ final class GalleryShareExtensionViewController: UIViewController {
 
     @objc private func cancel() {
         guard !isSaving else { return }
-        if didSaveVault {
+        if didQueueFilesystemItems {
             extensionContext?.completeRequest(returningItems: nil)
             return
         }
@@ -298,7 +284,7 @@ final class GalleryShareExtensionViewController: UIViewController {
             do {
                 try FileManager.default.removeItem(at: stagingDirectory)
                 try? FileManager.default.removeItem(at: GalleryLeasedStaging.marker(for: stagingDirectory))
-            } catch { } // Leave the marker so a later unlocked launch can retry cleanup.
+            } catch { } // Leave the marker so a later launch can retry cleanup.
         }
         stagingDirectory = nil
         try? stagingLease?.close()
