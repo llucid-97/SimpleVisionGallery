@@ -13,7 +13,7 @@ def block(marker):
 methods='\n'.join(block(m) for m in ['    func prefetch(items assets:', '    private func startPrefetchIfNeeded()', '    private func recordVideoPrerollOutcome(', '    func setSceneActive(_ active:', '    private func resumeVideoPlaybackIfEligible()', '    private func isVideoPlaybackActive('])
 code='''
 import Foundation
-struct GalleryMediaItem { let localIdentifier: String; var mediaType: PHAssetMediaType = .image }
+struct GalleryMediaItem { var isSharpScene = false;  let localIdentifier: String; var mediaType: PHAssetMediaType = .image }
 struct GallerySpatialVideoLookahead {}
 enum PHAssetMediaType { case image, video }
 final class GalleryPreparedVideo {}

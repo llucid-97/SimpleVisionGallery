@@ -1,4 +1,4 @@
-// Shared, lazy slideshow snapshots. Photos remains the owner of all media.
+// Shared slideshow snapshots retain lazy Photos fetches and ordered vault or folder records.
 import Foundation
 
 /// Tracks removed positions without copying a large album into an array of assets.
@@ -103,6 +103,7 @@ struct GalleryViewerSnapshot {
     // Carry committed grid removals into new playlists without losing pending rollback state.
     var committedNativeRemovals = IndexSet()
     var vaultRecords: [GalleryVaultRecord] = []
+    var filesystemRecords: [GalleryFilesystemMediaRecord] = []
     var mediaFilter: GalleryMediaFilter = .all
     var mediaSearch: String = ""
     var vaultSort: GalleryAssetSortMode = .photosOrder
@@ -110,7 +111,7 @@ struct GalleryViewerSnapshot {
     var vaultShuffleSeed = UUID()
 
     var nativeCount: Int { displayOrder?.count ?? fetch.count }
-    var count: Int { nativeCount + vaultRecords.count }
+    var count: Int { nativeCount + vaultRecords.count + filesystemRecords.count }
 }
 
 @MainActor
@@ -120,6 +121,7 @@ fileprivate final class GalleryViewerPlaylist {
     private var needsFreshMetadata = false
     private var displayIndexBySource: [Int: Int]?
     private(set) var vaultPositionByID: [UUID: Int]
+    private(set) var filesystemPositionByID: [String: Int]
     private let metadataCache: NSCache<NSString, PHAsset> = {
         let cache = NSCache<NSString, PHAsset>()
         cache.countLimit = 16
@@ -136,6 +138,9 @@ fileprivate final class GalleryViewerPlaylist {
         vaultPositionByID = Dictionary(uniqueKeysWithValues: snapshot.vaultRecords.enumerated().map {
             ($1.id, snapshot.nativeCount + $0)
         })
+        filesystemPositionByID = Dictionary(uniqueKeysWithValues: snapshot.filesystemRecords.enumerated().map {
+            ($1.id, snapshot.nativeCount + snapshot.vaultRecords.count + $0)
+        })
         displayIndexBySource = snapshot.displayOrder.map { order in
             Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
         }
@@ -144,7 +149,8 @@ fileprivate final class GalleryViewerPlaylist {
     func dropNativeFetch(_ emptyFetch: PHFetchResult<PHAsset>, album: GalleryAlbum) {
         let old = snapshot
         snapshot = GalleryViewerSnapshot(id: old.id, album: album, fetch: emptyFetch,
-            displayOrder: nil, vaultRecords: old.vaultRecords, mediaFilter: old.mediaFilter,
+            displayOrder: nil, vaultRecords: old.vaultRecords, filesystemRecords: old.filesystemRecords,
+            mediaFilter: old.mediaFilter,
             mediaSearch: old.mediaSearch, vaultSort: old.vaultSort,
             vaultSortAscending: old.vaultSortAscending, vaultShuffleSeed: old.vaultShuffleSeed)
         displayIndexBySource = nil
@@ -170,8 +176,12 @@ fileprivate final class GalleryViewerPlaylist {
         guard displayIndex >= 0, displayIndex < index.originalCount, !index.removed.contains(displayIndex) else { return nil }
         if displayIndex >= snapshot.nativeCount {
             let vaultIndex = displayIndex - snapshot.nativeCount
-            guard snapshot.vaultRecords.indices.contains(vaultIndex) else { return nil }
-            return .vault(snapshot.vaultRecords[vaultIndex])
+            if snapshot.vaultRecords.indices.contains(vaultIndex) {
+                return .vault(snapshot.vaultRecords[vaultIndex])
+            }
+            let filesystemIndex = vaultIndex - snapshot.vaultRecords.count
+            guard snapshot.filesystemRecords.indices.contains(filesystemIndex) else { return nil }
+            return .filesystem(snapshot.filesystemRecords[filesystemIndex])
         }
         return .photos(asset(at: displayIndex))
     }
@@ -296,6 +306,10 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
     private var vaultTransferSubscription: AnyCancellable?
     private var albumDeletionSubscription: AnyCancellable?
     private var vaultRestoreSubscription: AnyCancellable?
+    @Published private(set) var pendingFileTransfers = 0
+    @Published var fileTransferError: String?
+    private var fileTransferTail: Task<Void, Never>?
+    private var filesystemRemovalSubscription: AnyCancellable?
     private var restoredVaultIDs: Set<UUID> = []
     private var vaultIndex = GalleryVaultIndex()
     private var queuedVaultUpdates = Set<UUID>()
@@ -337,6 +351,11 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
         albumDeletionSubscription = NotificationCenter.default.publisher(for: .galleryAlbumWasDeleted).sink { [weak self] notification in
             if let id = notification.userInfo?["albumID"] as? String { self?.closeDeletedAlbum(id) }
         }
+        filesystemRemovalSubscription = NotificationCenter.default.publisher(for: .galleryFilesystemDidRemoveItems)
+            .sink { [weak self] notification in
+                guard let ids = notification.userInfo?["sourceIdentifierSet"] as? Set<String> else { return }
+                for id in ids { self?.removeFilesystemItem(id) }
+            }
         membershipSubscription = GalleryVirtualLibraryIndex.shared.$revision.dropFirst().sink { [weak self] _ in
             guard let self else { return }
             let index = GalleryVirtualLibraryIndex.shared
@@ -368,6 +387,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
         let emptyFetch = PHAsset.fetchAssets(withLocalIdentifiers: [], options: nil)
         for playlist in Array(playlists.values) {
             let old = playlist.snapshot
+            if old.album.filesystemAlbum != nil { continue }
             let oldNativeCount = old.nativeCount
             let oldRemoved = playlist.index.removed
             let remaining = old.vaultRecords.indices.filter { !oldRemoved.contains(oldNativeCount + $0) }
@@ -439,6 +459,77 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
         }
     }
 
+    func removeFilesystemItem(_ id: String) {
+        for playlist in Array(playlists.values) {
+            guard let position = playlist.filesystemPositionByID[id] else { continue }
+            applyRemovals(IndexSet(integer: position), to: playlist)
+        }
+    }
+
+    /// The sheet dismisses immediately. Serialize exports and keep navigation live during provider I/O.
+    func enqueueFileTransfer(_ item: GalleryMediaItem, copying: Bool,
+                             operation: @escaping @MainActor () async throws -> Void) {
+        let prior = fileTransferTail
+        let epoch = GalleryVaultService.shared.authEpoch
+        fileTransferError = nil
+        pendingFileTransfers += 1
+        if !copying { stageFilesystemMove(item) }
+        fileTransferTail = Task { @MainActor in
+            await prior?.value
+            defer {
+                pendingFileTransfers -= 1
+                if pendingFileTransfers == 0 { fileTransferTail = nil }
+            }
+            do {
+                if item.vaultRecord != nil, GalleryVaultService.shared.authEpoch != epoch {
+                    throw GalleryVaultTransferError.locked
+                }
+                try await operation()
+                if !copying { finishFilesystemMove(item.localIdentifier, succeeded: true) }
+            } catch {
+                if !copying { finishFilesystemMove(item.localIdentifier, succeeded: false) }
+                fileTransferError = error.localizedDescription
+            }
+            NotificationCenter.default.post(name: .galleryFilesystemDidChange, object: nil)
+        }
+    }
+
+    func stageFilesystemMove(_ item: GalleryMediaItem) {
+        let identifier = item.localIdentifier
+        for playlist in playlists.values {
+            let position: Int?
+            switch item {
+            case .filesystem(let record): position = playlist.filesystemPositionByID[record.id]
+            case .vault(let record): position = playlist.vaultPositionByID[record.id]
+            case .photos(let asset):
+                let sourceIndex = playlist.snapshot.fetch.index(of: asset)
+                position = sourceIndex == NSNotFound ? nil : playlist.displayIndex(forSource: sourceIndex)
+            }
+            guard let position, !playlist.index.removed.contains(position) else { continue }
+            let handoffs = sessions.values.filter { $0.playlist === playlist && $0.cursor == position }.map { session in
+                let successor = session.canGoNext ? session.position : session.position - 2
+                return (session, session.orderedIndex(at: successor))
+            }
+            playlist.pendingRemovals[identifier] = .init(position: position)
+            playlist.index.remove(IndexSet(integer: position))
+            for (session, successor) in handoffs { session.setCursor(successor) }
+            notify(playlist, orderChanged: true)
+        }
+    }
+
+    func finishFilesystemMove(_ itemID: String, succeeded: Bool) {
+        for playlist in playlists.values {
+            guard let pending = playlist.pendingRemovals.removeValue(forKey: itemID) else { continue }
+            if !succeeded && !pending.confirmed {
+                playlist.index.restore(IndexSet(integer: pending.position))
+                for session in sessions.values where session.playlist === playlist && session.cursor == nil {
+                    session.setCursor(pending.position)
+                }
+                notify(playlist, orderChanged: true)
+            }
+        }
+    }
+
     func refreshAlbums() async {
         let started = ProcessInfo.processInfo.systemUptime
         Self.gateLog.info("refresh_begin")
@@ -448,6 +539,13 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
         albumRefreshGeneration = generation
         let fetch = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
         var result: [GalleryAlbum] = albums.filter { $0.virtualScope != nil }
+        if let filesystemAlbums = try? await GalleryFilesystemAlbumService.shared.albums() {
+            result.append(contentsOf: filesystemAlbums.map { filesystem in
+                GalleryAlbum(id: "filesystem.album.\(filesystem.id.uuidString)", title: filesystem.name,
+                    assetCount: 0, collection: nil, coverAsset: nil,
+                    photoCount: 0, videoCount: 0, filesystemAlbum: filesystem)
+            })
+        }
         for index in 0..<fetch.count {
             let collection = fetch.object(at: index)
             // Move destinations need metadata, not per-album media counts.
@@ -471,6 +569,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
                 displayOrder: playlist.snapshot.displayOrder,
                 committedNativeRemovals: playlist.snapshot.committedNativeRemovals,
                 vaultRecords: playlist.snapshot.vaultRecords,
+                filesystemRecords: playlist.snapshot.filesystemRecords,
                 mediaFilter: playlist.snapshot.mediaFilter,
                 mediaSearch: playlist.snapshot.mediaSearch,
                 vaultSort: playlist.snapshot.vaultSort,
@@ -496,6 +595,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
                 displayOrder: playlist.snapshot.displayOrder,
                 committedNativeRemovals: playlist.snapshot.committedNativeRemovals,
                 vaultRecords: playlist.snapshot.vaultRecords,
+                filesystemRecords: playlist.snapshot.filesystemRecords,
                 mediaFilter: playlist.snapshot.mediaFilter,
                 mediaSearch: playlist.snapshot.mediaSearch,
                 vaultSort: playlist.snapshot.vaultSort,
@@ -758,6 +858,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
             vaultIndex = GalleryVaultIndex.fromPhotoLibrary(records: records, excludedIDs: restoredVaultIDs)
         }
         for playlist in Array(playlists.values) {
+            if playlist.snapshot.album.filesystemAlbum != nil { continue }
             let old = playlist.snapshot.vaultRecords
             let album = playlist.snapshot.album
             if album.collection == nil, album.virtualScope == nil,

@@ -51,7 +51,7 @@ final class GalleryMoveHistory {
             let id = String(destination.dropFirst(Self.photosPrefix.count))
             guard id != albumID, seen.insert(id).inserted,
                   let album = byID[id], !GalleryRecycleBin.isRecycleBin(album),
-                  album.collection?.canPerform(.addContent) == true
+                  album.filesystemAlbum?.isAvailable == true || album.collection?.canPerform(.addContent) == true
             else { return nil }
             return album
         }

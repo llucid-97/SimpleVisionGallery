@@ -9,6 +9,7 @@ struct PHFetchResult<T> {
 struct GalleryAlbum { let id: String; var title = "album"; var virtualScope: Scope? = .photos }
 enum Scope { case photos, unfiled, recycleBin }
 enum GalleryRecycleBin { static func isRecycleBinTitle(_ title: String) -> Bool { false } }
+struct GalleryFilesystemMediaRecord { let id: String }
 struct GalleryVaultRecord { let id: UUID }
 enum GalleryMediaFilter { case all }
 enum GalleryAssetSortMode { case photosOrder }
@@ -42,6 +43,7 @@ struct GalleryDeleteRequest {
     var nativeAssetCount: Int { assetDisplayOrder?.count ?? assetFetchResult?.count ?? 0 }
     var currentVaultPositions: [UUID: Int] = [:]
     var currentVaultDisplayIndex = GalleryPlaylistIndex(originalCount: 0)
+    var currentFilesystemRecords: [GalleryFilesystemMediaRecord] = []
     var currentVaultRecords: [GalleryVaultRecord] = []
     var isLoadingAlbum = false, isSortingAssets = false
     var viewerSnapshotID = UUID()

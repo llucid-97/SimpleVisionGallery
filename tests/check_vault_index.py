@@ -13,7 +13,7 @@ stubs='''import Foundation
 nonisolated enum PHAssetMediaType: Int { case image = 1, video = 2 }
 nonisolated enum GalleryVirtualScope: String { case photos, unfiled, recycleBin; var virtualID: String { rawValue } }
 nonisolated enum GalleryMediaFilter { case all, photos, videos }
-nonisolated enum GalleryAssetSortMode { case photosOrder, name, date, random }
+nonisolated enum GalleryAssetSortMode { case photosOrder, name, date, size, random }
 struct GalleryAlbum { let id: String; let title: String; var collection: String? = nil; var virtualScope: GalleryVirtualScope? = nil; var assetCount = 0 }
 nonisolated enum GalleryRecycleBin { static func isRecycleBinTitle(_ title: String) -> Bool { title.lowercased() == "recycle bin" } }
 '''

@@ -14,7 +14,7 @@ def block(marker):
 load=block('    func load(item asset:')
 code='''
 import Foundation
-struct GalleryMediaItem { let localIdentifier:String; let mediaType:Kind; let vaultRecord:Bool?; enum Kind { case video,image } }
+struct GalleryMediaItem { var isSharpScene = false;  let localIdentifier:String; let mediaType:Kind; let vaultRecord:Bool?; enum Kind { case video,image } }
 struct GalleryPreparedImage {
  let attemptedSpatial:Bool; let marker:String
  var spatialMode:Mode { attemptedSpatial ? .spatial : .mono }

@@ -14,7 +14,7 @@ method=block('    func prefetch(items assets:')
 rebalanced=block('    private func prefetchOwnersDidChange()') if '    private func prefetchOwnersDidChange()' in s else ''
 harness='''
 import Foundation
-struct GalleryMediaItem {
+struct GalleryMediaItem { var isSharpScene = false
  let localIdentifier: String
  var mediaType: PHAssetMediaType = .image
  var cacheKey: String { localIdentifier }

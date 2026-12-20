@@ -9,6 +9,7 @@ for i in range(begin,len(s)):
   if depth==0: source=s[start:i+1];break
 h='''
 import Foundation
+final class GalleryFilesystemLease {}
 class AVAsset {}
 enum GalleryMediaError: Error { case videoPrerollFailed }
 final class GalleryPrerollCompletion {

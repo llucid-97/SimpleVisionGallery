@@ -18,7 +18,7 @@ BUDGET
 nonisolated enum GalleryMediaError: Error { case missingMedia, prefetchBudgetExceeded, prefetchVideoSlotUnavailable }
 struct Resource { let id: UUID }
 struct Record { let id: UUID; let resource: Resource }
-struct GalleryMediaItem { let localIdentifier: String; let vaultRecord: Record?; var cacheKey: String { localIdentifier } }
+struct GalleryMediaItem { var photosAsset: Bool? { vaultRecord == nil ? true : nil }; let localIdentifier: String; let vaultRecord: Record?; var cacheKey: String { localIdentifier } }
 enum GalleryVaultResourceSelection { static func displayResource(for record: Record)->Resource? { record.resource } }
 @MainActor final class GalleryVaultStorage {
  static let shared=GalleryVaultStorage(); var isUnlocked=true; var cleanupWarning: String?; var bytes: Int64=100; var available: Int64=1024*1024*1024

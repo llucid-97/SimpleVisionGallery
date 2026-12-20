@@ -15,7 +15,7 @@ struct GalleryThumbnail: View {
     @State private var image: UIImage?
     @State private var requestID: PHImageRequestID?
     @State private var requestGeneration = 0
-    @State private var vaultTask: Task<Void, Never>?
+    @State private var thumbnailTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -24,19 +24,25 @@ struct GalleryThumbnail: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
-                Image(systemName: item.mediaType == .video ? "video" : "photo")
+                Image(systemName: item.isSharpScene ? "cube.transparent" : item.mediaType == .video ? "video" : "photo")
                     .font(.system(size: 26, weight: .medium))
                     .foregroundStyle(LensLabTheme.mutedInk.opacity(0.68))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .overlay(alignment: .topTrailing) {
+            if item.isSharpScene {
+                Label("SHARP", systemImage: "cube").font(.caption2.bold())
+                    .padding(6).background(.black.opacity(0.7), in: Capsule()).padding(6)
+            }
+        }
         .onAppear(perform: loadThumbnail)
         .onDisappear {
             cancelRequest()
             if item.vaultRecord != nil { image = nil }
         }
-        .onChange(of: item.localIdentifier) {
+        .onChange(of: item.cacheKey) {
             image = nil
             cancelRequest()
             loadThumbnail()
@@ -64,7 +70,7 @@ struct GalleryThumbnail: View {
     }
 
     private func loadThumbnail() {
-        guard requestID == nil, vaultTask == nil, image == nil else { return }
+        guard requestID == nil, thumbnailTask == nil, image == nil else { return }
         requestGeneration += 1
         let generation = requestGeneration
         if let asset = item.photosAsset {
@@ -75,13 +81,33 @@ struct GalleryThumbnail: View {
             }
             return
         }
+        if let record = item.filesystemRecord {
+            let key = item.cacheKey as NSString
+            if let cached = Self.fileThumbnails.object(forKey: key) {
+                image = cached
+                return
+            }
+            thumbnailTask = Task {
+                defer { if requestGeneration == generation { thumbnailTask = nil } }
+                do {
+                    try await GalleryThumbnailGate.shared.acquire()
+                    defer { GalleryThumbnailGate.shared.release() }
+                    try Task.checkCancellation()
+                    guard let result = try await Self.thumbnail(record),
+                          !Task.isCancelled, requestGeneration == generation else { return }
+                    Self.fileThumbnails.setObject(result, forKey: key, cost: Int(result.size.width * result.size.height) * 4)
+                    image = result
+                } catch { /* Keep the placeholder for offline or unreadable media. */ }
+            }
+            return
+        }
         guard let record = item.vaultRecord, record.mediaType == PHAssetMediaType.image.rawValue,
               let resource = GalleryVaultResourceSelection.displayResource(for: record) else { return }
-        vaultTask = Task { @MainActor in
-            defer { if requestGeneration == generation { vaultTask = nil } }
+        thumbnailTask = Task { @MainActor in
+            defer { if requestGeneration == generation { thumbnailTask = nil } }
             do {
-                try await GalleryVaultThumbnailGate.shared.acquire()
-                defer { GalleryVaultThumbnailGate.shared.release() }
+                try await GalleryThumbnailGate.shared.acquire()
+                defer { GalleryThumbnailGate.shared.release() }
                 let storage = GalleryVaultStorage.shared
                 if let data = try await storage.thumbnail(recordID: record.id, resourceID: resource.id),
                    let cached = UIImage(data: data) {
@@ -116,19 +142,49 @@ struct GalleryThumbnail: View {
         }
     }
 
+    private static let fileThumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 160
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    @concurrent private static func thumbnail(_ record: GalleryFilesystemMediaRecord) async throws -> UIImage? {
+        let lease = try record.lease()
+        defer { withExtendedLifetime(lease) {} }
+        switch record.mediaKind {
+        case .photo:
+            guard let source = CGImageSourceCreateWithURL(lease.url as CFURL, nil),
+                  let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 384
+                  ] as CFDictionary) else { return nil }
+            return UIImage(cgImage: pixels)
+        case .video:
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: lease.url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 384, height: 384)
+            return try await UIImage(cgImage: generator.image(at: .zero).image)
+        case .sharpScene:
+            return try SharpSceneArchiveAdapter.readThumbnail(from: lease.url)
+        }
+    }
+
     private func cancelRequest() {
         requestGeneration += 1
         if let requestID { manager.cancelImageRequest(requestID) }
         requestID = nil
-        vaultTask?.cancel()
-        vaultTask = nil
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
     }
 }
 
 /// Avoid decrypting dozens of visible thumbnails at once on large albums.
 @MainActor
-private final class GalleryVaultThumbnailGate {
-    static let shared = GalleryVaultThumbnailGate()
+private final class GalleryThumbnailGate {
+    static let shared = GalleryThumbnailGate()
     private var active = 0
     private var waiters: [(UUID, CheckedContinuation<Void, Error>)] = []
 

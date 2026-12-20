@@ -969,6 +969,142 @@ final class GalleryVaultService: ObservableObject {
         try result.get()
     }
 
+#if os(visionOS)
+    /// Save a Photos asset as a separate private record while preserving the Photos original.
+    func copyPhotosAssetToVault(_ asset: PHAsset, destination: GalleryVaultAlbum) async throws -> UUID {
+        try validateDestination(destination)
+        try beginOperation(requiresPhotoAccess: true)
+        let epoch = authEpoch
+        defer { endOperation() }
+        let prepared = try await GalleryVaultPhotoLibrary.prepare(asset, sourceAlbumID: nil, sourcePosition: nil)
+        guard isCurrent(epoch) else { throw GalleryVaultTransferError.locked }
+        let item = try await storage.createItemForTransfer(id: prepared.record.id)
+        do {
+            for (resource, descriptor) in zip(prepared.resources, prepared.record.resources) {
+                let writer = try item.writer(resourceID: descriptor.id)
+                let stream = GalleryVaultPhotoStream()
+                activeStream = stream
+                try await stream.run(resource: resource, consume: { try writer.append($0) }, finish: { try writer.finish() })
+                activeStream = nil
+            }
+            guard isCurrent(epoch) else { throw GalleryVaultTransferError.locked }
+            var record = prepared.record
+            record.sourceIdentifier = "photos-copy:" + asset.localIdentifier + ":" + UUID().uuidString
+            record.state = .privateItem
+            record.albums = [destination]
+            try await storage.commitIncoming(record, from: item)
+            let verified = try await storage.verifyCommitted(id: record.id)
+            guard isCurrent(epoch), verified.state == .privateItem else { throw GalleryVaultStorageError.incompleteItem }
+            publishIfCurrent(epoch)
+            return record.id
+        } catch {
+            activeStream = nil
+            await Task.detached { item.discard() }.value
+            throw error
+        }
+    }
+
+    /// Duplicate a vault record into another vault album without changing the source record.
+    func copyVaultRecord(_ source: GalleryVaultRecord, destination: GalleryVaultAlbum) async throws -> UUID {
+        try validateDestination(destination)
+        guard source.state == .privateItem, !GalleryVaultRecycleBin.contains(source) else { throw GalleryVaultTransferError.pendingCopyUnavailable }
+        try beginOperation(requiresPhotoAccess: false)
+        let epoch = authEpoch
+        defer { endOperation() }
+        let newID = UUID()
+        var plainFiles: [(GalleryVaultResource, URL)] = []
+        defer { for (_, url) in plainFiles { _ = storage.releasePlaintext(url) } }
+        for resource in source.resources {
+            plainFiles.append((resource, try await storage.decryptResource(recordID: source.id, resourceID: resource.id)))
+        }
+        guard isCurrent(epoch) else { throw GalleryVaultTransferError.locked }
+        let descriptors = source.resources.map { resource in
+            GalleryVaultResource(id: UUID(), type: resource.type, filename: resource.filename,
+                uniformTypeIdentifier: resource.uniformTypeIdentifier)
+        }
+        let item = try await storage.createItemForTransfer(id: newID)
+        do {
+            for ((_, url), descriptor) in zip(plainFiles, descriptors) {
+                let writer = try item.writer(resourceID: descriptor.id)
+                try await Task.detached(priority: .utility) {
+                    let handle = try FileHandle(forReadingFrom: url)
+                    defer { try? handle.close() }
+                    while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty { try writer.append(bytes) }
+                    try writer.finish()
+                }.value
+            }
+            guard isCurrent(epoch) else { throw GalleryVaultTransferError.locked }
+            var duplicate = source
+            duplicate.id = newID
+            duplicate.sourceIdentifier = "vault-copy:" + UUID().uuidString
+            duplicate.resources = descriptors
+            duplicate.albums = [destination]
+            duplicate.state = .privateItem
+            duplicate.restoredIdentifier = nil
+            try await storage.commitIncoming(duplicate, from: item)
+            guard try await storage.verifyCommitted(id: newID).state == .privateItem else { throw GalleryVaultStorageError.incompleteItem }
+            publishIfCurrent(epoch)
+            return newID
+        } catch {
+            await Task.detached { item.discard() }.value
+            throw error
+        }
+    }
+#endif
+
+    /// Commit a filesystem file directly into the encrypted vault before its caller retires the source.
+#if os(visionOS)
+    func importFilesystemFile(_ source: GalleryFilesystemMediaRecord, destination: GalleryVaultAlbum?) async throws -> UUID {
+        if let destination { try validateDestination(destination) }
+        guard source.mediaKind != .sharpScene else { throw GalleryFilesystemError.sceneDestination }
+        try beginOperation(requiresPhotoAccess: false)
+        let epoch = authEpoch
+        defer { publishIfCurrent(epoch); endOperation() }
+        let lease = try source.lease()
+        defer { withExtendedLifetime(lease) {} }
+        let url = lease.url
+        let id = UUID()
+        let item = try await storage.createItemForTransfer(id: id)
+        do {
+            let descriptorID = UUID()
+            let fileSize = source.fileSize
+            try await Task.detached(priority: .userInitiated) {
+                let writer = try item.writer(resourceID: descriptorID)
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                var total: Int64 = 0
+                while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty {
+                    try Task.checkCancellation()
+                    total += Int64(bytes.count)
+                    try writer.append(bytes)
+                }
+                guard total == fileSize else { throw GalleryVaultStorageError.incompleteItem }
+                try writer.finish()
+            }.value
+            guard isCurrent(epoch) else { throw GalleryVaultTransferError.locked }
+            let ext = URL(fileURLWithPath: source.filename).pathExtension
+            let type = UTType(filenameExtension: ext) ?? .data
+            let isVideo = source.mediaKind == .video
+            let descriptor = GalleryVaultResource(id: descriptorID, type: isVideo ? PHAssetResourceType.video.rawValue : PHAssetResourceType.photo.rawValue,
+                filename: source.filename, uniformTypeIdentifier: type.identifier)
+            let albumMembership = destination.map { [GalleryVaultAlbum(id: $0.id, title: $0.title, position: nil)] } ?? []
+            let record = GalleryVaultRecord(id: id, sourceIdentifier: source.id, filename: source.filename,
+                mediaType: isVideo ? PHAssetMediaType.video.rawValue : PHAssetMediaType.image.rawValue,
+                mediaSubtypes: 0, pixelWidth: source.pixelWidth ?? 0, pixelHeight: source.pixelHeight ?? 0,
+                duration: source.duration ?? 0, creationDate: source.creationDate, modificationDate: source.modificationDate,
+                latitude: nil, longitude: nil, isFavorite: false, albums: albumMembership,
+                resources: [descriptor], state: .privateItem, restoredIdentifier: nil)
+            try await storage.commitIncoming(record, from: item)
+            let verified = try await storage.verifyCommitted(id: id)
+            guard isCurrent(epoch), verified.state == .privateItem else { throw GalleryVaultStorageError.incompleteItem }
+            return id
+        } catch {
+            await Task.detached { item.discard() }.value
+            throw error
+        }
+    }
+#endif
+
     private func importQueuedSharesInBatch(epoch: UUID) async throws {
         let session = try storage.intakeSession()
         let batches = try await Task.detached(priority: .utility) { try GalleryVaultInbox.batchFiles() }.value

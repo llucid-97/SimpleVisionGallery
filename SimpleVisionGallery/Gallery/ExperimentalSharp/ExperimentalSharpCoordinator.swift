@@ -200,6 +200,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let revision: Date?
         let vaultID: UUID?
         let inVaultBin: Bool
+        var isPhotos: Bool { vaultID == nil && !id.hasPrefix("filesystem:") }
 
         init(_ item: GalleryMediaItem) {
             id = item.localIdentifier
@@ -250,6 +251,11 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let directory: URL
         let dismiss: DismissImmersiveSpaceAction
         let media: GalleryViewerMedia
+        let isArchive: Bool
+    }
+
+    private var isArchiveRequest: Bool {
+        (pendingRequest ?? request)?.isArchive == true
     }
 
     private static let cacheDirectory = FileManager.default.temporaryDirectory
@@ -376,9 +382,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
             self?.unloadAfterPrefetch(preservingForeground: true)
         }.store(in: &subscriptions)
         notifications.publisher(for: .galleryPhotosAccessDidRevoke).sink { [weak self] _ in
-            self?.invalidate(reason: .photosRevoked) { $0.vaultID == nil }
+            self?.invalidate(reason: .photosRevoked) { $0.isPhotos }
         }.store(in: &subscriptions)
-        notifications.publisher(for: .galleryVaultDidHideItems).sink { [weak self] note in
+        notifications.publisher(for: .galleryVaultDidHideItems)
+            .merge(with: notifications.publisher(for: .galleryFilesystemDidRemoveItems)).sink { [weak self] note in
             let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String> ?? []
             self?.invalidate(reason: .hidden) { ids.contains($0.id) }
         }.store(in: &subscriptions)
@@ -419,10 +426,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func revalidatePhotos() {
-        let photos = sources.filter { $0.vaultID == nil }
+        let photos = sources.filter { $0.isPhotos }
         guard !photos.isEmpty else { return }
         let visible = Self.visiblePhotos(ids: photos.map(\.id))
-        invalidate(reason: .photosChanged) { $0.vaultID == nil && !visible.contains($0) }
+        invalidate(reason: .photosChanged) { $0.isPhotos && !visible.contains($0) }
     }
 
     private static func visiblePhotos(ids: [String]) -> Set<Source> {
@@ -493,7 +500,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     private func resetPrefetch() {
-        cancelWork(.disabled)
+        if !isArchiveRequest { cancelWork(.disabled) }
         if inlinePortalOwner != nil { clearInlinePortal() }
         discardLookahead()
     }
@@ -948,13 +955,16 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
 
     @discardableResult
     func start(item: GalleryMediaItem, owner: UUID, mode: SplatViewingMode,
-               preset: ERP180RigPreset = .highPPD, open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction, media: GalleryViewerMedia) -> Bool {
-        guard work == nil, mode == .immersive, activeViewers.contains(owner), Self.prefetchEnabled,
+               preset: ERP180RigPreset = .highPPD, open: OpenImmersiveSpaceAction, dismiss: DismissImmersiveSpaceAction, media: GalleryViewerMedia,
+               archive: HemisphereLayerAsset? = nil) -> Bool {
+        guard work == nil, mode == .immersive,
+              (archive != nil || (activeViewers.contains(owner) && Self.prefetchEnabled)),
               !inlinePortalBlocked(for: owner) else { return false }
         closeInlinePortal(owner: owner)
         statusOwner = owner
         error = nil
-        guard let model = Self.findModel().url else {
+        let model = archive == nil ? Self.findModel().url : nil
+        guard model != nil || archive != nil else {
             error = "Sharp.mlmodelc is missing. Add it to the app bundle or Documents."
             return false
         }
@@ -962,7 +972,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let token = UUID()
         let directory = Self.cacheDirectory.appending(path: token.uuidString, directoryHint: .isDirectory)
         let next = Request(owner: owner, photoKey: item.cacheKey, key: key, token: token,
-                           directory: directory, dismiss: dismiss, media: media)
+                           directory: directory, dismiss: dismiss, media: media, isArchive: archive != nil)
         evictPortalLookahead()
         let drain = unloadAfterPrefetch()
         let previousDismissal = beginDismissal()
@@ -990,7 +1000,16 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                 await media.beginSharpMemoryAdmission(for: item)
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
-                let retained = try await prepareScene(item: item, request: next, model: model)
+                let retained: Int
+                if let archive {
+                    guard request?.token == token else { throw CancellationError() }
+                    hemispherePresentation = SharpHemispherePresentation(asset: archive)
+                    retained = archive.sourceSplatCount
+                } else if let model {
+                    retained = try await prepareScene(item: item, request: next, model: model)
+                } else {
+                    throw GenerationError.sourceUnavailable
+                }
                 try Task.checkCancellation()
                 try verifyAccess(to: key.source)
                 await openPresentation(token: token, open: open)
@@ -1238,6 +1257,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     }
 
     func cancel(owner: UUID, reason: CancelReason) {
+        if reason == .disabled, (pendingRequest ?? request)?.owner == owner, isArchiveRequest {
+            return
+        }
         if statusOwner == owner {
             statusOwner = nil
             status = nil
@@ -1251,6 +1273,9 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
     func cancelAndWait(owner: UUID, reason: CancelReason) async {
         // The load task can run before SwiftUI delivers the settings change.
         if !Self.prefetchEnabled { disableSharp() }
+        if reason == .disabled, (pendingRequest ?? request)?.owner == owner, isArchiveRequest {
+            return
+        }
         let activeWork = (statusOwner == owner || request?.owner == owner || pendingRequest?.owner == owner) ? work : nil
         closeInlinePortal(owner: owner)
         let pendingInlineCleanup = inlinePortalCleanup
@@ -1313,7 +1338,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                   let record = GalleryVaultService.shared.records.first(where: { $0.id == id }),
                   Source(.vault(record)) == source
             else { throw GenerationError.sourceUnavailable }
-        } else if !Self.visiblePhotos(ids: [source.id]).contains(source) {
+        } else if source.isPhotos && !Self.visiblePhotos(ids: [source.id]).contains(source) {
             throw GenerationError.sourceUnavailable
         }
     }
