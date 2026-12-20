@@ -1098,13 +1098,13 @@ private struct GalleryViewerPane: View {
 }
 
 private struct GallerySharpControlBar: View {
-    let placement: SplatVisionControls
+    let placement: SharpHemispherePresentation
     let isComparing: Bool
     let compare: () -> Void
     let close: () -> Void
 
-    @State private var scale: Float = 1
-    @State private var distance: Float = 0
+    private var scale: Float { placement.scaleMultiplier }
+    private var distance: Float { placement.distanceOffsetMeters }
     @State private var showingScaleOptions = false
 
     var body: some View {
@@ -1236,18 +1236,14 @@ private struct GallerySharpControlBar: View {
 
     private func setScale(_ value: Float) {
         placement.scaleMultiplier = value
-        scale = placement.scaleMultiplier
     }
 
     private func adjustDistance(by amount: Float) {
         placement.distanceOffsetMeters += amount
-        distance = placement.distanceOffsetMeters
     }
 
     private func resetPlacement() {
         placement.reset()
-        scale = placement.scaleMultiplier
-        distance = placement.distanceOffsetMeters
     }
 }
 
