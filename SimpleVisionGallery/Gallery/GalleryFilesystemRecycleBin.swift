@@ -30,7 +30,10 @@ extension GalleryFilesystemAlbumService {
     }
 
     /// Stages and journals the payload before removing its original file.
-    func moveToRecycleBin(_ record: GalleryFilesystemMediaRecord) throws -> GalleryFilesystemMediaRecord {
+    func moveToRecycleBin(
+        _ record: GalleryFilesystemMediaRecord,
+        beforeRemoval: (@Sendable (URL) throws -> Void)? = nil
+    ) throws -> GalleryFilesystemMediaRecord {
         let album = try self.album(record.albumID)
         guard album.matches(record) else { throw GalleryFilesystemError.unavailableAlbum }
         let lease = try record.lease()
@@ -68,6 +71,7 @@ extension GalleryFilesystemAlbumService {
                 CGImageDestinationAddImage(target, image, nil)
                 _ = CGImageDestinationFinalize(target)
             }
+            try beforeRemoval?(payload)
             try verifyUnchanged(record, at: lease.url, expectedResourceID: identity)
             try FileManager.default.removeItem(at: lease.url)
             removeCachedRecord(record)

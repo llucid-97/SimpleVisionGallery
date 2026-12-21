@@ -42,6 +42,7 @@ struct GalleryView: View {
     @Binding var isPresented: Bool
     @StateObject private var manager = GalleryManager()
     @State private var showingMoveSheet = false
+    @State private var splitVideosAlbum: GalleryAlbum?
     @State private var showingSettings = false
     @AppStorage(GalleryAppearance.accentColorKey) private var accentRGB = GalleryAppearance.defaultAccentRGB
     @State private var showingThumbnailSize = false
@@ -87,6 +88,9 @@ struct GalleryView: View {
         }
         .sheet(isPresented: $showingMoveSheet) {
             GalleryMoveSheet(manager: manager, isPresented: $showingMoveSheet)
+        }
+        .sheet(item: $splitVideosAlbum) { album in
+            SplitVideosSheet(album: album, manager: manager)
         }
         .gallerySharing(sharing)
         .galleryShareInbox()
@@ -879,6 +883,13 @@ struct GalleryView: View {
                 }
             }
             if manager.selectedAlbum != nil {
+                if let album = manager.selectedAlbum, !manager.isRecycleBin(album: album),
+                   album.filesystemAlbum != nil || album.collection != nil {
+                    Menu("Tools", systemImage: "wrench.and.screwdriver") {
+                        Button("Split Videos…", systemImage: "film.stack") { splitVideosAlbum = album }
+                    }
+                    Divider()
+                }
                 if manager.selectedCount > 0 { selectionMenuOptions } else { selectAllMenuButton }
                 Divider()
             }

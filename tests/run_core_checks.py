@@ -6,7 +6,7 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 checks = sorted((root / 'tests').glob('check_*.py'))
-required = {'check_filesystem_albums.py', 'check_erp180.py', 'check_sharing_input.py'}
+required = {'check_filesystem_albums.py', 'check_erp180.py', 'check_sharing_input.py', 'check_split_videos.py'}
 missing = required.difference(check.name for check in checks)
 if missing:
     raise SystemExit(f'Missing core checks: {sorted(missing)}')
