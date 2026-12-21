@@ -44,7 +44,7 @@ cp "$FIXTURES"/capture-*.jpg "$APP/"
 cp "$FIXTURES/capture-fixtures.json" "$APP/"
 cp "$FIXTURES/capture-fixtures.json" "$OUT/"
 xcrun simctl install "$DEVICE" "$APP"
-read -r -a ids <<< "${CAPTURE_SURFACES:-albums photos recycle-bin album-detail loading empty error rename move delete-confirmation vault-confirmation selection toast settings vault about menus overflow-menu sort-menu filter-menu visibility-menu selection-menu album-actions-menu native-viewer native-viewer-pair viewer-more-menu privacy licenses about-faq-expanded thumbnail-size-popover album-delete album-delete-recovery theme}"
+read -r -a ids <<< "${CAPTURE_SURFACES:-albums photos recycle-bin album-detail loading empty error rename move delete-confirmation selection toast settings about menus overflow-menu sort-menu filter-menu visibility-menu selection-menu album-actions-menu native-viewer native-viewer-pair viewer-more-menu privacy licenses about-faq-expanded thumbnail-size-popover album-delete theme}"
 for id in "${ids[@]}"; do
   xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true
   xcrun simctl launch "$DEVICE" "$BUNDLE" -gallery-capture-surface "$id"

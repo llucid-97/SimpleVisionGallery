@@ -70,11 +70,11 @@ struct CaptureSurface: View {
                 GalleryCinemaDesign(context: cinemaContext, startsAtBottom: true)
             case "photos", "recycle-bin", "album-detail", "selection", "loading", "empty", "error", "toast":
                 GalleryCinemaDesign(context: cinemaContext)
-            case "settings", "vault", "about", "about-faq-expanded", "privacy", "licenses", "rename", "move", "thumbnail-size-popover", "album-delete", "album-delete-recovery":
+            case "settings", "about", "about-faq-expanded", "privacy", "licenses", "rename", "move", "thumbnail-size-popover", "album-delete":
                 GalleryCinemaDesign(context: cinemaContext)
                     .blur(radius: 9)
                     .sheet(isPresented: .constant(true)) { overlayContent }
-            case "delete-confirmation", "vault-confirmation":
+            case "delete-confirmation":
                 GalleryCinemaDesign(context: cinemaContext)
                     .alert(stateTitle, isPresented: .constant(true)) {
                         Button("Cancel", role: .cancel) {}
@@ -130,18 +130,16 @@ struct CaptureSurface: View {
     @ViewBuilder private var overlayContent: some View {
         switch id {
         case "settings": GallerySettingsView(manager: manager).frame(width: 650, height: 800)
-        case "vault": GalleryVaultView(resultMessage: $result, albumRetryIDs: $retries).frame(width: 580)
         case "about", "about-faq-expanded": GalleryAboutView(expandFAQ: id == "about-faq-expanded").frame(width: 650, height: 800)
         case "privacy": NavigationStack { GalleryPrivacyView() }.frame(width: 650, height: 800)
         case "licenses": NavigationStack { GalleryLicensesView() }.frame(width: 650, height: 600)
         case "thumbnail-size-popover": GalleryThumbnailSizePopover(thumbnailSize: .constant(GalleryMediaGridLayout.defaultThumbnailSize))
-        case "album-delete", "album-delete-recovery":
-            GalleryAlbumDeletionSheet(plan: GalleryAlbumDeletionPlan(albumID: "capture-0", title: "City at Dusk", hadPhotosAlbum: true,
-                photoIDs: GalleryCaptureFixtures.records.filter { $0.scene == 0 }.map { "synthetic-\($0.index)" }, sharedPhotoCount: 0, vaultRecords: []),
-                isRecoveryReview: id == "album-delete-recovery")
+        case "album-delete":
+            GalleryAlbumDeletionSheet(plan: GalleryAlbumDeletionPlan(albumID: "capture-0", title: "City at Dusk",
+                photoIDs: GalleryCaptureFixtures.records.filter { $0.scene == 0 }.map { "synthetic-\($0.index)" }, sharedPhotoCount: 0))
                 .allowsHitTesting(false)
         case "rename": GalleryRenameAlbumSheet(album: syntheticAlbums[0], manager: manager)
-        default: GalleryMoveSheet(manager: manager, isPresented: .constant(true), canMoveToVault: false, moveToVault: { _ in })
+        default: GalleryMoveSheet(manager: manager, isPresented: .constant(true))
         }
     }
 
@@ -161,9 +159,9 @@ struct CaptureSurface: View {
             mediaContent: AnyView(captureMediaGrid), emptyContent: AnyView(explicitState),
             cover: { album in AnyView(CaptureAlbumArtwork(album: album)) },
             openAlbum: { _ in }, renameAlbum: { _ in }, deleteAlbum: { _ in }, toggleVisibility: { _ in },
-            moveAlbumToVault: { _ in }, restoreAlbumFromVault: { _ in }, selectSection: { _ in },
+            selectSection: { _ in },
             reorderAlbumID: nil, beginReordering: { _ in }, cancelReordering: {}, reorderAlbum: { _, _, _ in },
-            showSettings: {}, showVault: {}, addFolder: {}, importScene: {}, relinkFolder: { _ in }, removeFolder: { _ in }
+            showSettings: {}, addFolder: {}, importScene: {}, relinkFolder: { _ in }, removeFolder: { _ in }, createSubfolder: { _ in }
         )
     }
 
@@ -175,7 +173,7 @@ struct CaptureSurface: View {
             Button("Select", systemImage: "checkmark.circle") {}
             Menu { ForEach(GalleryMediaFilter.allCases, id: \.self) { filter in Button(filter.title) {} } }
                 label: { Label("Filter", systemImage: "line.3.horizontal.decrease") }
-            Menu { Button("Private Vault") {}; Button("Gallery Settings") {} }
+            Menu { Button("Gallery Settings") {} }
                 label: { Image(systemName: "ellipsis").frame(width: 40, height: 40) }
         }
         .buttonStyle(LensLabSecondaryButtonStyle())
@@ -193,7 +191,7 @@ struct CaptureSurface: View {
                 Button {} label: { Label("Select", systemImage: "checkmark.circle").frame(minHeight: 26) }
                 Menu { ForEach(GalleryMediaFilter.allCases, id: \.self) { filter in Button(filter.title) {} } }
                     label: { Label("Filter", systemImage: "line.3.horizontal.decrease").frame(minHeight: 40) }
-                Menu { Button("Private Vault") {}; Button("Gallery Settings") {} }
+                Menu { Button("Gallery Settings") {} }
                     label: { Image(systemName: "ellipsis").frame(width: 40, height: 40) }
             }
             .buttonStyle(LensLabSecondaryButtonStyle())
@@ -215,7 +213,7 @@ struct CaptureSurface: View {
             Button {} label: { Image(systemName: "checkmark.circle").frame(width: 40, height: 40) }
             Menu { ForEach(GalleryMediaFilter.allCases, id: \.self) { filter in Button(filter.title) {} } }
                 label: { Image(systemName: "line.3.horizontal.decrease").frame(width: 40, height: 40) }
-            Menu { Button("Private Vault") {}; Button("Gallery Settings") {} }
+            Menu { Button("Gallery Settings") {} }
                 label: { Image(systemName: "ellipsis").frame(width: 40, height: 40) }
         }
         .buttonStyle(LensLabSecondaryButtonStyle())
@@ -245,7 +243,6 @@ struct CaptureSurface: View {
         case "rename": "Rename album"
         case "move": "Move to album"
         case "delete-confirmation": "Delete selected items?"
-        case "vault-confirmation": "Move to Private Vault?"
         case "selection": "3 items selected"
         case "toast": "Album order updated"
         default: "Library unavailable"
@@ -262,7 +259,6 @@ struct CaptureSurface: View {
         case "rename": "Enter a new album name. (Mock sheet; save is disabled.)"
         case "move": "Choose a destination album. (Mock sheet; moving items is disabled.)"
         case "delete-confirmation": "The selected items will be moved to Recently Deleted. (Mock alert; action disabled.)"
-        case "vault-confirmation": "Items will be encrypted before leaving Photos. (Mock alert; action disabled.)"
         case "selection": "Select albums or items to run a batch action. (Mock selection state.)"
         case "toast": "Transient feedback appears after a completed action. (Mock banner.)"
         default: "Photo Library access is unavailable. Check access in Settings. (Mock state)"
@@ -293,7 +289,6 @@ struct CaptureSurface: View {
         case "Refresh": "arrow.clockwise"
         case "Visibility": "eye"
         case "Delete Album…": "trash"
-        case "Private Vault", "Move Album to Private Vault", "Move to Private Vault": "lock"
         case "Gallery Settings": "gearshape"
         case "Share": "square.and.arrow.up"
         case "Rename Album": "pencil"
@@ -321,9 +316,9 @@ struct CaptureSurface: View {
         case "sort-menu": GalleryAlbumSortMode.allCases.map(\.title)
         case "filter-menu": GalleryMediaFilter.allCases.map(\.title)
         case "visibility-menu": ["Albums · 6", "Hidden · 0"]
-        case "selection-menu": ["Move to Private Vault", "Share", "Clear Selection", "Select All", "Move to Recycle Bin"]
-        case "album-actions-menu": ["Delete Album…", "Sort", "Move Album to Private Vault", "Hide Album from List", "Rename Album"]
-        default: ["Visibility", "Refresh", "Private Vault", "Gallery Settings"]
+        case "selection-menu": ["Share", "Clear Selection", "Select All", "Move to Recycle Bin"]
+        case "album-actions-menu": ["Delete Album…", "Sort", "Hide Album from List", "Rename Album"]
+        default: ["Visibility", "Refresh", "Gallery Settings"]
         }
     }
 

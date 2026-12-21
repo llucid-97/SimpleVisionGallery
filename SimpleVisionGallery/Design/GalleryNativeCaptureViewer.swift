@@ -38,8 +38,6 @@ struct GalleryNativeCaptureViewer: View {
                 .popover(isPresented: .constant(showsMoreMenu)) {
                     VStack(alignment: .leading, spacing: 12) {
                         Button("Shuffle", systemImage: "shuffle") {}
-                        Button("Move to Private Vault", systemImage: "lock") {}
-                        Button("Private Vault", systemImage: "lock") {}
                         Button("Share", systemImage: "square.and.arrow.up") {}
                     }
                     .labelStyle(.titleAndIcon)

@@ -42,9 +42,6 @@ struct GalleryView: View {
     @Binding var isPresented: Bool
     @StateObject private var manager = GalleryManager()
     @State private var showingMoveSheet = false
-    @State private var moveAssets: [PHAsset] = []
-    @State private var moveSourceAlbumID: String?
-    @State private var pendingVaultMove: GalleryVaultTransferRequest?
     @State private var showingSettings = false
     @AppStorage(GalleryAppearance.accentColorKey) private var accentRGB = GalleryAppearance.defaultAccentRGB
     @State private var showingThumbnailSize = false
@@ -59,17 +56,15 @@ struct GalleryView: View {
     @State private var selectedAlbumIDs: Set<String> = []
     @State private var deletionReview: GalleryDeletionPlan?
     @StateObject private var sharing = GalleryShareController()
-    @ObservedObject private var vault = GalleryVaultService.shared
     @ObservedObject private var deleteQueue = GalleryDeleteQueue.shared
-    @State private var showingVault = false
-    @State private var vaultTransfer: GalleryVaultTransferRequest?
-    @State private var vaultMessage: String?
-    @State private var vaultAlbumRetryIDs: [UUID] = []
     @State private var isChoosingFilesystemFolder = false
     @State private var isImportingSharpScene = false
     @State private var isRelinkingFilesystemFolder = false
     @State private var filesystemAlbumToRelink: GalleryAlbum?
     @State private var filesystemError: String?
+    @State private var filesystemAlbumForSubfolder: GalleryAlbum?
+    @State private var filesystemSubfolderName = ""
+    @State private var filesystemAlbumToUnlink: GalleryAlbum?
     @State private var filesystemDeletionReview: [GalleryFilesystemMediaRecord]?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("gallery.thumbnailSize.v1") private var thumbnailSize = GalleryMediaGridLayout.defaultThumbnailSize
@@ -81,7 +76,6 @@ struct GalleryView: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             content
-                .blur(radius: showingMoveSheet || showingSettings || showingVault || albumToRename != nil || albumDeletion != nil ? 9 : 0)
 
             if let toast = manager.toast {
                 GalleryToastBanner(toast: toast)
@@ -90,27 +84,17 @@ struct GalleryView: View {
                     .zIndex(10)
             }
         }
-        .sheet(isPresented: $showingMoveSheet, onDismiss: {
-            if let pending = pendingVaultMove, vault.isUnlocked { vaultTransfer = pending }
-            pendingVaultMove = nil
-            moveAssets = []
-        }) {
-            GalleryMoveSheet(manager: manager, isPresented: $showingMoveSheet,
-                canMoveToVault: (try? manager.selectedMediaItems().contains(where: \.isSharpScene)) == false) { destination in
-                pendingVaultMove = .items(moveAssets, destination: destination, sourceAlbumID: moveSourceAlbumID)
-            }
+        .sheet(isPresented: $showingMoveSheet) {
+            GalleryMoveSheet(manager: manager, isPresented: $showingMoveSheet)
         }
         .gallerySharing(sharing)
+        .galleryShareInbox()
         .preferredColorScheme(.dark)
         .tint(GalleryAppearance.accent(for: accentRGB))
         .sheet(isPresented: $showingSettings) {
             GallerySettingsView(manager: manager)
         }
-        .sheet(isPresented: $showingVault) {
-            GalleryVaultView(resultMessage: $vaultMessage, albumRetryIDs: $vaultAlbumRetryIDs)
-        }
-        .modifier(GalleryVaultConfirmation(request: $vaultTransfer, showingVault: $showingVault, resultMessage: $vaultMessage))
-        .sheet(item: $albumDeletion, onDismiss: { vault.isReviewingAlbumDeletion = false }) { plan in
+        .sheet(item: $albumDeletion) { plan in
             GalleryAlbumDeletionSheet(plan: plan) { Task { await manager.loadAlbums() } }
         }
         .alert("Album deletion", isPresented: Binding(get: { albumDeletionError != nil }, set: { if !$0 { albumDeletionError = nil } })) {
@@ -119,6 +103,22 @@ struct GalleryView: View {
         .alert("Filesystem Album", isPresented: Binding(get: { filesystemError != nil }, set: { if !$0 { filesystemError = nil } })) {
             Button("OK", role: .cancel) { filesystemError = nil }
         } message: { Text(filesystemError ?? "") }
+        .alert("Create Subfolder", isPresented: Binding(get: { filesystemAlbumForSubfolder != nil }, set: { if !$0 { filesystemAlbumForSubfolder = nil; filesystemSubfolderName = "" } })) {
+            TextField("Folder name", text: $filesystemSubfolderName)
+            Button("Cancel", role: .cancel) { filesystemAlbumForSubfolder = nil; filesystemSubfolderName = "" }
+            Button("Create") { createFilesystemSubfolder() }
+                .disabled(filesystemSubfolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: { Text("Create a folder inside the linked Filesystem Gallery.") }
+        .alert("Unlink Folder?", isPresented: Binding(get: { filesystemAlbumToUnlink != nil }, set: { if !$0 { filesystemAlbumToUnlink = nil } })) {
+            Button("Cancel", role: .cancel) { filesystemAlbumToUnlink = nil }
+            Button("Unlink", role: .destructive) {
+                guard let album = filesystemAlbumToUnlink else { return }
+                filesystemAlbumToUnlink = nil
+                Task { do { try await manager.removeFilesystemAlbum(album) } catch { filesystemError = error.localizedDescription } }
+            }
+        } message: {
+            Text("This removes the gallery link from SimpleVisionGallery. Files in the folder will stay on disk.")
+        }
         .fileImporter(isPresented: $isChoosingFilesystemFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             handleFilesystemFolderImport(result)
         }
@@ -141,8 +141,8 @@ struct GalleryView: View {
         .alert(item: $deletionReview) { review in
             Alert(
                 title: Text("Delete \(review.totalCount) item\(review.totalCount == 1 ? "" : "s")?"),
-                message: Text(deletionConfirmationMessage(for: review)),
-                primaryButton: .destructive(Text(review.candidates.isEmpty ? "Delete Permanently" : "Continue to Photos")) {
+                message: Text("Photos will ask to delete the selected items. They may move to Recently Deleted, depending on your Photos settings."),
+                primaryButton: .destructive(Text("Continue to Photos")) {
                     Task {
                         await manager.deleteSelectionFromLibrary(review: review)
                     }
@@ -175,21 +175,8 @@ struct GalleryView: View {
         .onChange(of: albumVisibility) {
             clearAlbumSelection()
         }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked {
-                sharing.tearDown()
-                deletionReview = nil
-                vaultMessage = nil
-                vaultAlbumRetryIDs = []
-                pendingVaultMove = nil
-                vaultTransfer = nil
-                albumDeletion = nil
-                albumDeletionError = nil
-            }
-        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
-                vault.receiveSharedItemsOnActivation()
                 Task {
                     let previous = manager.authorizationStatus
                     await manager.refreshPhotoAuthorization()
@@ -226,7 +213,7 @@ struct GalleryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if manager.hasPhotoAccess || vault.isUnlocked || manager.selectedAlbum?.filesystemAlbum != nil {
+        if manager.hasPhotoAccess || manager.selectedAlbum?.filesystemAlbum != nil {
             GalleryCinemaDesign(context: designContext, photosUseOrnaments: usesLibraryOrnaments)
         } else {
             classicContent
@@ -259,9 +246,11 @@ struct GalleryView: View {
             HStack(spacing: 12) {
                 GalleryDesignSearchField(query: $albumSearch).frame(width: 300)
                 albumSortMenu.labelStyle(.titleAndIcon)
-                albumSelectionButton.labelStyle(.titleAndIcon)
-                if isSelectingAlbums { albumVisibilityAction }
-                mediaFilterMenu
+                if manager.librarySection != .folders {
+                    albumSelectionButton.labelStyle(.titleAndIcon)
+                    if isSelectingAlbums { albumVisibilityAction }
+                    mediaFilterMenu
+                }
                 overflowMenu(compact: true)
             }
         }
@@ -286,10 +275,9 @@ struct GalleryView: View {
                 if manager.isAlbumHidden(album) { manager.unhideAlbums(withIDs: [album.id]) }
                 else { manager.hideAlbums(withIDs: [album.id]) }
             },
-            moveAlbumToVault: prepareAlbumVaultTransfer,
-            restoreAlbumFromVault: restoreAlbumFromVault,
             selectSection: { section in
                 clearAlbumSelection()
+                albumSearch = ""
                 Task { await manager.openLibrarySection(section) }
             },
             reorderAlbumID: reorderAlbumID,
@@ -305,19 +293,18 @@ struct GalleryView: View {
                 reorderAlbumID = nil
             },
             showSettings: { showingSettings = true },
-            showVault: { showingVault = true },
             addFolder: { isChoosingFilesystemFolder = true },
             importScene: { isImportingSharpScene = true },
             relinkFolder: { filesystemAlbumToRelink = $0; isRelinkingFilesystemFolder = true },
             removeFolder: { album in
-                Task { do { try await manager.removeFilesystemAlbum(album) } catch { filesystemError = error.localizedDescription } }
-            }
+                filesystemAlbumToUnlink = album
+            },
+            createSubfolder: { filesystemAlbumForSubfolder = $0 }
         )
     }
 
     private var designActions: some View {
         HStack(spacing: 16) {
-            GalleryVaultSessionButton()
             albumSortMenu.labelStyle(.iconOnly).galleryHoverLabel("Sort")
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 16) {
@@ -331,7 +318,6 @@ struct GalleryView: View {
                     albumSelectionButton
                     if isSelectingAlbums { albumVisibilityAction }
                     Divider()
-                    Button("Private Vault", systemImage: "lock") { showingVault = true }
                     filesystemActions
                     Button("Gallery Settings", systemImage: "gearshape") { showingSettings = true }
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.loadAlbums() } }
@@ -353,6 +339,20 @@ struct GalleryView: View {
             guard let url = urls.first else { return }
             Task { do { try await manager.addFilesystemFolder(url) } catch { filesystemError = error.localizedDescription } }
         case .failure(let error): filesystemError = error.localizedDescription
+        }
+    }
+
+    private func createFilesystemSubfolder() {
+        guard let album = filesystemAlbumForSubfolder else { return }
+        let name = filesystemSubfolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        filesystemAlbumForSubfolder = nil
+        filesystemSubfolderName = ""
+        Task {
+            do {
+                guard let filesystemAlbum = album.filesystemAlbum else { return }
+                _ = try await GalleryFilesystemAlbumService.shared.createSubfolder(named: name, in: filesystemAlbum.id)
+                await manager.refreshFilesystemAlbum(album)
+            } catch { filesystemError = error.localizedDescription }
         }
     }
 
@@ -408,7 +408,7 @@ struct GalleryView: View {
     }
 
     private var filesystemActionsPanel: some View {
-        LensLabSection(title: "Filesystem Albums", subtitle: "Browse linked folders and import SHARP scenes without Photos access.") {
+        LensLabSection(title: "Folders", subtitle: nil) {
             HStack(spacing: 10) {
                 Button("Add Folder…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
                     .buttonStyle(LensLabSecondaryButtonStyle())
@@ -420,23 +420,27 @@ struct GalleryView: View {
             if !manager.albums.filter({ $0.filesystemAlbum != nil }).isEmpty {
                 ForEach(manager.albums.filter({ $0.filesystemAlbum != nil })) { album in
                     Button {
-                        Task { await manager.openAlbum(album) }
+                        if album.filesystemAlbum?.isAvailable == false {
+                            filesystemAlbumToRelink = album
+                            isRelinkingFilesystemFolder = true
+                        } else { Task { await manager.openAlbum(album) } }
                     } label: {
-                        Label("\(album.title) · \(album.assetCount)", systemImage: album.filesystemAlbum?.isAvailable == true ? "folder" : "exclamationmark.folder")
+                        Label(album.filesystemAlbum?.isAvailable == true ? album.title : "\(album.title) · Unavailable — Relink",
+                              systemImage: album.filesystemAlbum?.isAvailable == true ? "folder" : "exclamationmark.folder")
                     }
                     .buttonStyle(LensLabSecondaryButtonStyle())
                     .contextMenu {
                         Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.refreshFilesystemAlbum(album) } }
-                        if album.filesystemAlbum?.isAvailable == false, album.filesystemAlbum?.isBuiltInPreCooked == false {
+                        if album.filesystemAlbum?.isBuiltInPreCooked == false {
                             Button("Relink Folder…", systemImage: "link") { filesystemAlbumToRelink = album; isRelinkingFilesystemFolder = true }
                         }
                         if album.filesystemAlbum?.isBuiltInPreCooked == true {
                             Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
                         }
+                        Button("Create Subfolder…", systemImage: "folder.badge.plus") { filesystemAlbumForSubfolder = album }
+                            .disabled(album.filesystemAlbum?.isAvailable != true)
                         if album.filesystemAlbum?.isBuiltInPreCooked == false {
-                            Button("Remove Album", systemImage: "folder.badge.minus", role: .destructive) {
-                                Task { do { try await manager.removeFilesystemAlbum(album) } catch { filesystemError = error.localizedDescription } }
-                            }
+                            Button("Unlink Folder…", systemImage: "folder.badge.minus") { filesystemAlbumToUnlink = album }
                         }
                     }
                 }
@@ -473,7 +477,6 @@ struct GalleryView: View {
         GalleryMediaToolbar(query: $mediaSearch, placeholder: "Search in \(album.title)",
             isSearching: manager.isIndexingMediaSearch, showsBackButton: showsBackButton && manager.librarySection != .photos,
             searchMaxWidth: searchMaxWidth, back: { manager.closeAlbum() }) {
-            GalleryVaultSessionButton()
             if album.filesystemAlbum?.isAvailable == false, album.filesystemAlbum?.isBuiltInPreCooked == false {
                 Button("Unavailable — Relink Folder") {
                     filesystemAlbumToRelink = album
@@ -603,7 +606,7 @@ struct GalleryView: View {
                         if manager.selectedCount > 0 {
                             moveSelectionButton
                         }
-                    } else {
+                    } else if manager.librarySection != .folders {
                         albumSelectionButton
                         if isSelectingAlbums {
                             albumVisibilityAction
@@ -793,8 +796,6 @@ struct GalleryView: View {
 
     private var moveSelectionButton: some View {
         Button {
-            moveAssets = (try? manager.selectedAssets()) ?? []
-            moveSourceAlbumID = manager.selectedAlbum?.virtualScope == nil ? manager.selectedAlbum?.id : nil
             showingMoveSheet = true
         } label: {
             Label("Move", systemImage: "arrowshape.turn.up.right")
@@ -807,8 +808,8 @@ struct GalleryView: View {
 
     private func overflowMenu(compact: Bool) -> some View {
         Menu {
-            if manager.hasPhotoAccess || vault.isUnlocked || manager.selectedAlbum?.filesystemAlbum != nil {
-                if manager.selectedAlbum == nil { visibilityMenu }
+            if manager.hasPhotoAccess || manager.selectedAlbum?.filesystemAlbum != nil {
+                if manager.selectedAlbum == nil && manager.librarySection != .folders { visibilityMenu }
                 if compact {
                     if manager.selectedAlbum != nil {
                         sortMenu
@@ -818,7 +819,7 @@ struct GalleryView: View {
                             mediaSelectionButton
                         #endif
                         if manager.selectedCount > 0 { moveSelectionButton }
-                    } else {
+                    } else if manager.librarySection != .folders {
                         albumSelectionButton
                         if isSelectingAlbums { albumVisibilityAction }
                     }
@@ -839,7 +840,6 @@ struct GalleryView: View {
                 filesystemActions
                 Divider()
             }
-            Button("Private Vault", systemImage: "lock") { showingVault = true }
             Button("Gallery Settings", systemImage: "gearshape") {
                 showingSettings = true
             }
@@ -858,17 +858,11 @@ struct GalleryView: View {
     private var selectionMenuOptions: some View {
         Group {
             if manager.selectedAlbum?.filesystemAlbum == nil {
-            Button("Move to Private Vault", systemImage: "lock") { prepareSelectionVaultTransfer() }
-                .disabled(vault.isBusy)
-            if vault.isUnlocked {
-                Button("Restore to Photos", systemImage: "lock.open") { restoreSelection() }
-                    .disabled(vault.isBusy)
-            }
-            Button("Share", systemImage: "square.and.arrow.up") {
-                do { sharing.start(assets: try manager.selectedAssets()) }
-                catch { sharing.error = error.localizedDescription }
-            }
-            .disabled(sharing.isPreparing)
+                Button("Share", systemImage: "square.and.arrow.up") {
+                    do { sharing.start(assets: try manager.selectedAssets()) }
+                    catch { sharing.error = error.localizedDescription }
+                }
+                .disabled(sharing.isPreparing)
             }
             Button("Clear Selection", systemImage: "xmark.circle") {
                 manager.clearSelection()
@@ -908,9 +902,7 @@ struct GalleryView: View {
         switch manager.authorizationStatus {
         case .authorized, .limited:
             if manager.isLoadingAlbums {
-                return vault.isUnlocked && manager.totalAlbumCount > 0
-                    ? "\(manager.loadedAlbumCount)/\(manager.totalAlbumCount) albums"
-                    : "Loading"
+                return manager.totalAlbumCount > 0 ? "\(manager.loadedAlbumCount)/\(manager.totalAlbumCount) albums" : "Loading"
             }
             if manager.isLoadingAlbum {
                 return "Opening album"
@@ -1050,22 +1042,10 @@ struct GalleryView: View {
                             .contextMenu {
                                 if manager.canDeleteAlbum(album) {
                                     Button("Delete Album…", systemImage: "trash", role: .destructive) { prepareAlbumDeletion(album) }
-                                        .disabled(vault.isBusy || manager.isPerformingOperation)
+                                        .disabled(manager.isPerformingOperation)
                                         .accessibilityIdentifier("gallery-album-delete")
                                 }
-                                if manager.hasVaultRecords(in: album) {
-                                    Button("Restore Private Items to Photos", systemImage: "lock.open") {
-                                        restoreAlbumFromVault(album)
-                                    }
-                                    .disabled(vault.isBusy)
-                                }
-                                if album.collection != nil {
-                                    Button("Move Album to Private Vault", systemImage: "lock") {
-                                        prepareAlbumVaultTransfer(album)
-                                    }
-                                    .disabled(vault.isBusy)
-                                }
-                                if manager.isAlbumHidden(album) {
+                                                if manager.isAlbumHidden(album) {
                                     Button {
                                         manager.unhideAlbums(withIDs: [album.id])
                                     } label: {
@@ -1093,10 +1073,9 @@ struct GalleryView: View {
                                             filesystemAlbumToRelink = album
                                             isRelinkingFilesystemFolder = true
                                         }
-                                        Button("Remove Album", systemImage: "folder.badge.minus", role: .destructive) {
-                                            Task { do { try await manager.removeFilesystemAlbum(album) } catch { filesystemError = error.localizedDescription } }
-                                        }
+                                        Button("Unlink Folder…", systemImage: "folder.badge.minus") { filesystemAlbumToUnlink = album }
                                     }
+                                    Button("Create Subfolder…", systemImage: "folder.badge.plus") { filesystemAlbumForSubfolder = album }
                                     if album.filesystemAlbum?.isBuiltInPreCooked == true {
                                         Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
                                     }
@@ -1114,6 +1093,7 @@ struct GalleryView: View {
     }
 
     private var displayedAlbums: [GalleryAlbum] {
+        if manager.librarySection == .folders { return manager.visibleAlbums }
         switch albumVisibility {
         case .visible:
             return manager.visibleAlbums
@@ -1217,11 +1197,8 @@ struct GalleryView: View {
                 GalleryAssetGrid(
                     manager: manager,
                     thumbnailSize: CGFloat(thumbnailSize),
-                    showsSourceBadge: vault.isUnlocked,
-                    onOpen: openMedia,
-                    onVaultRecycle: { id in deleteQueue.enqueueVaultRecycle(recordID: id) },
-                    onVaultPutBack: { id in deleteQueue.enqueueVaultPutBack(recordID: id) },
-                    onVaultDelete: { id in deleteQueue.enqueuePermanentVaultDelete(recordID: id) }
+                    showsSourceBadge: false,
+                    onOpen: openMedia
                 )
                 .allowsHitTesting(!(manager.isSortingAssets && manager.sortingMessage != nil) && !manager.isPerformingOperation)
                 .opacity(manager.isSortingAssets && manager.sortingMessage != nil ? 0.72 : 1)
@@ -1253,99 +1230,16 @@ struct GalleryView: View {
         #endif
     }
 
-    private func prepareAlbumVaultTransfer(_ album: GalleryAlbum) {
-        guard !vault.isBusy, let fetch = manager.vaultAlbumAssets(album), fetch.count > 0 else {
-            vaultMessage = "This album has no available Photos items to move."
-            showingVault = true
-            return
-        }
-        vaultTransfer = .album(album.title, fetch: fetch, id: album.id)
-    }
-
-    private func prepareSelectionVaultTransfer() {
-        guard !vault.isBusy else { return }
-        do {
-            let items = try manager.selectedMediaItems()
-            let assets = items.compactMap(\.photosAsset)
-            guard assets.count == items.count else {
-                vaultMessage = "Select only Photos-library items to move into the vault."
-                showingVault = true
-                return
-            }
-            vaultTransfer = .items(assets)
-        } catch {
-            vaultMessage = error.localizedDescription
-            showingVault = true
-        }
-    }
-
     private func prepareAlbumDeletion(_ album: GalleryAlbum) {
         Task { @MainActor in
             do {
-                let plan = try await vault.prepareAlbumDeletion(album)
-                vault.isReviewingAlbumDeletion = true
+                let plan = try await GalleryRecycleBin.prepareAlbumDeletion(album)
                 albumDeletion = plan
             } catch { albumDeletionError = error.localizedDescription }
         }
     }
 
-    private func restoreSelection() {
-        guard !vault.isBusy else { return }
-        do {
-            let items = try manager.selectedMediaItems()
-            let records = items.compactMap(\.vaultRecord)
-            guard records.count == items.count else {
-                vaultMessage = "Select only private items to restore to Photos."
-                showingVault = true
-                return
-            }
-            restoreVaultRecords(records)
-        } catch {
-            vaultMessage = error.localizedDescription
-            showingVault = true
-        }
-    }
 
-    private func restoreAlbumFromVault(_ album: GalleryAlbum) {
-        guard !vault.isBusy else { return }
-        restoreVaultRecords(manager.vaultRecords(in: album))
-    }
-
-    private func restoreVaultRecords(_ records: [GalleryVaultRecord]) {
-        guard !records.isEmpty else { return }
-        let ids = records.map(\.id)
-        vaultAlbumRetryIDs = []
-        showingVault = true
-        vaultMessage = nil
-        Task { @MainActor in
-            do {
-                try await vault.restore(recordIDs: ids)
-                vaultMessage = "Restored \(ids.count) item\(ids.count == 1 ? "" : "s") to Photos."
-                manager.clearSelection()
-            } catch {
-                if vault.isUnlocked {
-                    vaultMessage = error.localizedDescription
-                    if let failure = error as? GalleryVaultTransferError,
-                       case .albumUnavailable = failure { vaultAlbumRetryIDs = ids }
-                }
-            }
-        }
-    }
-
-    private func deletionConfirmationMessage(for review: GalleryDeletionPlan) -> String {
-        var parts: [String] = []
-        if !review.vaultCandidates.isEmpty {
-            parts.append("\(review.vaultCandidates.count) Private Vault item\(review.vaultCandidates.count == 1 ? "" : "s") will be permanently deleted and cannot be recovered.")
-        }
-        if !review.candidates.isEmpty {
-            parts.append("Photos will ask to delete \(review.candidates.count) item\(review.candidates.count == 1 ? "" : "s") from the full library. iCloud Photos may sync the deletion to other devices. Photos normally moves deleted items to Recently Deleted.")
-            if !review.vaultCandidates.isEmpty {
-                parts.append("If you cancel the Photos confirmation, the vault items will not be deleted.")
-            }
-        }
-        parts.append("No other items are included.")
-        return parts.joined(separator: " ")
-    }
 }
 
 private struct GalleryAssetGrid: View {
@@ -1353,83 +1247,42 @@ private struct GalleryAssetGrid: View {
     let thumbnailSize: CGFloat
     let showsSourceBadge: Bool
     let onOpen: (Int) -> Void
-    let onVaultRecycle: (UUID) -> Void
-    let onVaultPutBack: (UUID) -> Void
-    let onVaultDelete: (UUID) -> Void
 
-    private var columns: [GridItem] {
-        GalleryMediaGridLayout.columns(thumbnailSize: thumbnailSize)
-    }
+    private var columns: [GridItem] { GalleryMediaGridLayout.columns(thumbnailSize: thumbnailSize) }
 
     var body: some View {
         VStack(spacing: 12) {
             if let anchor = manager.rangeAnchorIndex {
                 Text("Range starts at item \(anchor + 1). Long pinch the end item to select through it.")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(LensLabTheme.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+                    .font(.caption.weight(.semibold)).foregroundStyle(LensLabTheme.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                     .background(LensLabTheme.card, in: RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("gallery-range-anchor-status")
             } else if manager.selectedCount > 0 {
                 Text("Long pinch the first item for a range start, then long pinch the end item.")
-                    .font(.caption)
-                    .foregroundStyle(LensLabTheme.mutedInk)
-                    .padding(12)
+                    .font(.caption).foregroundStyle(LensLabTheme.mutedInk).padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(LensLabTheme.card, in: RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("gallery-range-selection-hint")
             }
-
             LazyVGrid(columns: columns, spacing: GalleryMediaGridLayout.gap) {
                 ForEach(0..<manager.visibleAssetCount, id: \.self) { index in
                     if let item = manager.mediaItem(at: index) {
-                        GalleryAssetCell(
-                            item: item,
-                            showsSourceBadge: showsSourceBadge,
-                            index: index,
-                            isSelected: manager.selectedIndexes.contains(index),
-                            hasRangeAnchor: manager.rangeAnchorIndex == index,
-                            manager: manager,
-                            onVaultRecycle: onVaultRecycle,
-                            onVaultPutBack: onVaultPutBack,
-                            onVaultDelete: onVaultDelete,
-                            onTap: {
-                                onOpen(index)
-                            },
-                            onLongPinch: {
-                                manager.handleLongPinch(index: index)
-                            }
-                        )
-                        .onAppear {
-                            manager.assetDidAppear(index: index)
-                            manager.loadMoreIfNeeded(appearingIndex: index)
-                        }
-                        .onDisappear {
-                            manager.assetDidDisappear(index: index)
-                        }
+                        GalleryAssetCell(item: item, showsSourceBadge: showsSourceBadge, index: index,
+                            isSelected: manager.selectedIndexes.contains(index), hasRangeAnchor: manager.rangeAnchorIndex == index,
+                            manager: manager, onTap: { onOpen(index) }, onLongPinch: { manager.handleLongPinch(index: index) })
+                            .onAppear { manager.assetDidAppear(index: index); manager.loadMoreIfNeeded(appearingIndex: index) }
+                            .onDisappear { manager.assetDidDisappear(index: index) }
                     }
                 }
             }
-
             if manager.visibleAssetCount < manager.totalAssetCount {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading more media...")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(LensLabTheme.mutedInk)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading more media...").font(.caption.weight(.semibold)).foregroundStyle(LensLabTheme.mutedInk) }
+                    .frame(maxWidth: .infinity).padding(.vertical, 10)
             } else {
                 Text("\(manager.totalAssetCount) item\(manager.totalAssetCount == 1 ? "" : "s")")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(LensLabTheme.ink)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(LensLabTheme.card, in: Capsule())
-                    .frame(maxWidth: .infinity)
+                    .font(.caption.weight(.semibold)).foregroundStyle(LensLabTheme.ink).padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(LensLabTheme.card, in: Capsule()).frame(maxWidth: .infinity)
             }
         }
     }
@@ -1442,186 +1295,88 @@ private struct GalleryAssetCell: View {
     let isSelected: Bool
     let hasRangeAnchor: Bool
     let manager: GalleryManager
-    let onVaultRecycle: (UUID) -> Void
-    let onVaultPutBack: (UUID) -> Void
-    let onVaultDelete: (UUID) -> Void
     let onTap: () -> Void
     let onLongPinch: () -> Void
-    @ObservedObject private var vault = GalleryVaultService.shared
-    @State private var pendingVaultDeleteID: UUID?
     @State private var filesystemInfoRecord: GalleryFilesystemMediaRecord?
 
     var body: some View {
-        Color.clear
-            .aspectRatio(1, contentMode: .fit)
-            .overlay {
-                GalleryThumbnail(item: item, manager: manager)
-                    .clipped()
-            }
+        Color.clear.aspectRatio(1, contentMode: .fit).overlay { GalleryThumbnail(item: item, manager: manager).clipped() }
             .clipped()
             .overlay(alignment: .top) {
                 HStack(alignment: .top, spacing: 4) {
                     if item.mediaType == .video {
-                        GalleryAssetBadge(
-                            text: GalleryAssetCell.videoDurationText(item.duration),
-                            icon: "video.fill",
-                            tint: LensLabTheme.previewSurface.opacity(0.82)
-                        )
+                        GalleryAssetBadge(text: Self.videoDurationText(item.duration), icon: "video.fill", tint: LensLabTheme.previewSurface.opacity(0.82))
                     }
                     Spacer(minLength: 0)
                     VStack(spacing: 0) {
                         if showsSourceBadge {
-                            Image(systemName: item.vaultRecord != nil ? "lock.fill" : (item.filesystemRecord != nil ? "folder.fill" : "photo"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(.black.opacity(0.8), in: Circle())
-                                .accessibilityLabel(sourceLabel)
+                            Image(systemName: item.filesystemRecord != nil ? "folder.fill" : "photo")
+                                .font(.caption.weight(.semibold)).foregroundStyle(.white).frame(width: 24, height: 24)
+                                .background(.black.opacity(0.8), in: Circle()).accessibilityLabel(sourceLabel)
                         }
                         if isSelected {
-                            ZStack {
-                                Circle().fill(LensLabTheme.cyan).frame(width: 28, height: 28)
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(LensLabTheme.primaryButtonInk)
-                            }
+                            ZStack { Circle().fill(LensLabTheme.cyan).frame(width: 28, height: 28); Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(LensLabTheme.primaryButtonInk) }
                         }
                     }
-                }
-                .padding(6)
+                }.padding(6)
             }
             .overlay(alignment: .bottomLeading) {
-                if hasRangeAnchor {
-                    GalleryAssetBadge(text: "Range start", icon: "flag.fill", tint: LensLabTheme.orange)
-                        .padding(6)
-                }
+                if hasRangeAnchor { GalleryAssetBadge(text: "Range start", icon: "flag.fill", tint: LensLabTheme.orange).padding(6) }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(selectionStrokeColor, lineWidth: isSelected || hasRangeAnchor ? 3 : 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .gesture(selectionGesture)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint(mediaTapHint)
-            .accessibilityIdentifier("gallery-asset-\(index)")
-            .accessibilityAction {
-                onTap()
-            }
-            .accessibilityAction(named: "Set Range Endpoint") {
-                onLongPinch()
-            }
+            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(selectionStrokeColor, lineWidth: isSelected || hasRangeAnchor ? 3 : 1) }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous)).gesture(selectionGesture)
+            .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(accessibilityLabel)
+            .accessibilityHint(mediaTapHint).accessibilityIdentifier("gallery-asset-\(index)")
+            .accessibilityAction { onTap() }.accessibilityAction(named: "Set Range Endpoint") { onLongPinch() }
             .contextMenu {
-                if let record = item.filesystemRecord {
-                    Button("Info", systemImage: "info.circle") { filesystemInfoRecord = record }
-                }
-                if let record = item.vaultRecord {
-                    if GalleryVaultRecycleBin.contains(record) {
-                        Button("Put Back", systemImage: "arrow.uturn.backward") {
-                            onVaultPutBack(record.id)
-                        }
-                        Button("Delete Permanently", systemImage: "trash.slash", role: .destructive) {
-                            pendingVaultDeleteID = record.id
-                        }
-                    } else {
-                        Button("Move to Recycle Bin", systemImage: "trash") {
-                            onVaultRecycle(record.id)
-                        }
-                    }
-                }
+                if let record = item.filesystemRecord { Button("Info", systemImage: "info.circle") { filesystemInfoRecord = record } }
             }
-            .sheet(item: $filesystemInfoRecord) { record in
-                GalleryFilesystemInfoView(record: record)
-            }
-            .confirmationDialog("Delete Permanently?", isPresented: Binding(
-                get: { pendingVaultDeleteID != nil },
-                set: { if !$0 { pendingVaultDeleteID = nil } }
-            ), titleVisibility: .visible) {
-                Button("Delete Permanently", role: .destructive) {
-                    if let id = pendingVaultDeleteID { onVaultDelete(id) }
-                    pendingVaultDeleteID = nil
-                }
-                Button("Cancel", role: .cancel) { pendingVaultDeleteID = nil }
-            } message: {
-                Text("This private item will be permanently deleted and cannot be undone.")
-            }
-            .onChange(of: vault.isUnlocked) { _, unlocked in
-                if !unlocked { pendingVaultDeleteID = nil }
-            }
+            .sheet(item: $filesystemInfoRecord) { record in GalleryFilesystemInfoView(record: record) }
     }
 
     private var selectionGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.55, maximumDistance: 32)
-            .exclusively(before: TapGesture())
-            .onEnded { result in
-                switch result {
-                case .first(true):
-                    onLongPinch()
-                case .second:
-                    onTap()
-                default:
-                    break
-                }
-            }
+        LongPressGesture(minimumDuration: 0.55, maximumDistance: 32).exclusively(before: TapGesture()).onEnded { result in
+            switch result { case .first(true): onLongPinch(); case .second: onTap(); default: break }
+        }
     }
-
     private var mediaTapHint: String {
         #if os(visionOS)
-            return "Tap to open, or toggle selection in Select mode. Long pinch to set a range endpoint."
+        return "Tap to open, or toggle selection in Select mode. Long pinch to set a range endpoint."
         #else
-            return "Short pinch to toggle selection. Long pinch to set a range endpoint."
+        return "Short pinch to toggle selection. Long pinch to set a range endpoint."
         #endif
     }
-
     private var selectionStrokeColor: Color {
-        if hasRangeAnchor {
-            return LensLabTheme.orange
-        }
-        if isSelected {
-            return LensLabTheme.cyan
-        }
+        if hasRangeAnchor { return LensLabTheme.orange }
+        if isSelected { return LensLabTheme.cyan }
         return LensLabTheme.cardLine.opacity(0.65)
     }
-
-    private var sourceLabel: String {
-        if item.vaultRecord != nil { return "In Private Vault" }
-        if item.filesystemRecord != nil { return "In Filesystem Album" }
-        return "In Photos"
-    }
-
+    private var sourceLabel: String { item.filesystemRecord != nil ? "In Filesystem Gallery" : "In Photos" }
     private var accessibilityLabel: String {
         let mediaName = item.mediaType == .video ? "Video" : "Photo"
-        return "\(item.isSharpScene ? "SHARP scene" : mediaName) \(index + 1)\(item.vaultRecord != nil ? ", private" : "")\(isSelected ? ", selected" : "")\(showsSourceBadge ? ", " + sourceLabel : "")"
+        return "\(item.isSharpScene ? "SHARP scene" : mediaName) \(index + 1)\(isSelected ? ", selected" : "")\(showsSourceBadge ? ", " + sourceLabel : "")"
     }
-
     private static func videoDurationText(_ duration: TimeInterval) -> String {
-        guard duration.isFinite, duration > 0 else {
-            return "Video"
-        }
-
+        guard duration.isFinite, duration > 0 else { return "Video" }
         let totalSeconds = Int(duration.rounded())
-        let minutes = totalSeconds / 60
-        let seconds = totalSeconds % 60
-        return "\(minutes):\(String(format: "%02d", seconds))"
+        return "\(totalSeconds / 60):\(String(format: "%02d", totalSeconds % 60))"
     }
 }
 
 private struct GalleryAlbumCover: View {
     let album: GalleryAlbum
     let manager: GalleryManager
-    @ObservedObject private var vault = GalleryVaultService.shared
 
     @State private var coverAsset: PHAsset?
+    @State private var filesystemCoverRecord: GalleryFilesystemMediaRecord?
 
     var body: some View {
         Group {
             if let coverAsset = coverAsset ?? album.coverAsset {
                 GalleryThumbnail(asset: coverAsset, manager: manager)
-            } else if vault.isUnlocked, let record = manager.vaultCover(in: album) {
-                GalleryThumbnail(item: .vault(record), manager: manager)
+            } else if let filesystemCoverRecord {
+                GalleryThumbnail(item: .filesystem(filesystemCoverRecord), manager: manager)
             } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(LensLabTheme.cyan.opacity(0.12))
@@ -1634,12 +1389,12 @@ private struct GalleryAlbumCover: View {
         }
         .task(id: "\(album.id)-\(album.assetCount)-\(manager.mediaFilter.rawValue)") {
             coverAsset = nil
+            filesystemCoverRecord = nil
             if let collection = album.collection {
                 coverAsset = manager.coverAsset(for: collection)
-            } else if let scope = album.virtualScope {
-                let filter = GalleryVirtualMediaFilter(rawValue: manager.mediaFilter.rawValue) ?? .all
-                let snapshot = await GalleryVirtualLibraryIndex.shared.snapshot(for: scope, mediaFilter: filter)
-                if let first = snapshot.displayOrder.first { coverAsset = snapshot.fetch.object(at: first) }
+            } else if let filesystemAlbum = album.filesystemAlbum, filesystemAlbum.isAvailable {
+                do { filesystemCoverRecord = try await GalleryFilesystemAlbumService.shared.records(in: filesystemAlbum.id, coverOnly: true).first }
+                catch { filesystemCoverRecord = nil }
             }
         }
     }
@@ -1855,41 +1610,25 @@ struct GalleryRenameAlbumSheet: View {
 struct GalleryMoveSheet: View {
     @ObservedObject var manager: GalleryManager
     @Binding var isPresented: Bool
-    let canMoveToVault: Bool
-    let moveToVault: (GalleryVaultAlbum) -> Void
-    @ObservedObject private var vault = GalleryVaultService.shared
-    @State private var vaultAlbums = false
-    @State private var vaultDestinations: [GalleryVaultAlbum] = []
     @State private var newAlbumName = ""
     @State private var albumFilter = ""
     @State private var isCopying = false
+    @State private var hasSharpSceneSelection = false
+    private var hasFilesystemSelection: Bool { manager.selectedAlbum?.filesystemAlbum != nil }
 
     private var recentDestinations: [GalleryAlbum] {
-        let recent = GalleryMoveHistory.shared.recentAlbums(
-            from: manager.browsableAlbums,
-            excluding: manager.selectedAlbum?.id
-        )
-        return GalleryAlbumSearch.filter(recent, query: albumFilter)
-    }
-
-    private var recentVaultDestinations: [GalleryVaultAlbum] {
-        guard vault.isUnlocked else { return [] }
-        return GalleryMoveHistory.shared.recentVaultAlbums(from: vaultDestinations,
-            excluding: manager.selectedAlbum?.id)
-            .filter { albumFilter.isEmpty || $0.title.localizedStandardContains(albumFilter) }
+        let recent = GalleryMoveHistory.shared.recentAlbums(from: manager.browsableAlbums, excluding: manager.selectedAlbum?.id)
+        return GalleryAlbumSearch.filter(recent.filter { !hasSharpSceneSelection || $0.filesystemAlbum != nil }, query: albumFilter)
     }
 
     private var destinationAlbums: [GalleryAlbum] {
         let recentIDs = Set(recentDestinations.map(\.id))
         let available = manager.browsableAlbums.filter {
-            $0.id != manager.selectedAlbum?.id && ($0.collection?.canPerform(.addContent) == true || $0.filesystemAlbum != nil)
+            $0.id != manager.selectedAlbum?.id && !GalleryRecycleBin.isRecycleBin($0)
+                && (!hasSharpSceneSelection || $0.filesystemAlbum != nil)
+                && ($0.collection?.canPerform(.addContent) == true || $0.filesystemAlbum != nil)
         }
-        return GalleryAlbumSearch.filter(available, query: albumFilter)
-            .filter { !recentIDs.contains($0.id) }
-    }
-
-    private var hasFilesystemSelection: Bool {
-        (try? manager.selectedMediaItems().contains(where: { $0.filesystemRecord != nil })) == true
+        return GalleryAlbumSearch.filter(available, query: albumFilter).filter { !recentIDs.contains($0.id) }
     }
 
     private func transferSelection(to album: GalleryAlbum?, newName: String? = nil) {
@@ -1921,38 +1660,23 @@ struct GalleryMoveSheet: View {
     }
 
     private func destinationButton(_ album: GalleryAlbum, accessibilityPrefix: String) -> some View {
-        Button {
-            transferSelection(to: album)
-        } label: {
+        Button { transferSelection(to: album) } label: {
             HStack(spacing: 12) {
-                Image(systemName: "rectangle.stack")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(LensLabTheme.cyan)
-                    .frame(width: 26)
-
+                Image(systemName: album.filesystemAlbum == nil ? "rectangle.stack" : "folder")
+                    .font(.callout.weight(.semibold)).foregroundStyle(LensLabTheme.cyan).frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(album.title)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(LensLabTheme.ink)
-                        .lineLimit(1)
-                    Text("\(album.assetCount) item\(album.assetCount == 1 ? "" : "s")")
-                        .font(.caption)
-                        .foregroundStyle(LensLabTheme.mutedInk)
+                    Text(album.title).font(.callout.weight(.semibold)).foregroundStyle(LensLabTheme.ink).lineLimit(1)
+                    Text(album.filesystemAlbum?.isAvailable == false ? "Unavailable — relink folder" : "\(album.assetCount) item\(album.assetCount == 1 ? "" : "s")")
+                        .font(.caption).foregroundStyle(album.filesystemAlbum?.isAvailable == false ? LensLabTheme.orange : LensLabTheme.mutedInk)
                 }
                 Spacer()
-                Image(systemName: "arrow.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(LensLabTheme.mutedInk)
+                Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(LensLabTheme.mutedInk)
             }
-            .padding(10)
-            .background(.white.opacity(0.36), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(LensLabTheme.cardLine.opacity(0.66), lineWidth: 1)
-            }
+            .padding(10).background(.white.opacity(0.36), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(LensLabTheme.cardLine.opacity(0.66), lineWidth: 1) }
         }
         .buttonStyle(.plain)
-        .disabled(manager.isPerformingOperation || album.filesystemAlbum?.isAvailable == false || ((try? manager.selectedMediaItems().contains(where: \.isSharpScene)) == true && album.filesystemAlbum == nil))
+        .disabled(manager.isPerformingOperation || album.filesystemAlbum?.isAvailable == false || (hasSharpSceneSelection && album.filesystemAlbum == nil))
         .accessibilityIdentifier(accessibilityPrefix + album.id)
     }
 
@@ -1960,168 +1684,67 @@ struct GalleryMoveSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(isCopying ? "Copy Selected Items" : "Move Selected Items")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(LensLabTheme.ink)
-
-                    Text("\(manager.selectedCount) selected")
-                        .font(.caption)
-                        .foregroundStyle(LensLabTheme.mutedInk)
+                    Text(isCopying ? "Copy Selected Items" : "Move Selected Items").font(.title3.weight(.semibold)).foregroundStyle(LensLabTheme.ink)
+                    Text("\(manager.selectedCount) selected").font(.caption).foregroundStyle(LensLabTheme.mutedInk)
                 }
-
                 Spacer()
-
-                Button {
-                    isPresented = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.callout.weight(.semibold))
-                }
-                .buttonStyle(LensLabSecondaryButtonStyle())
+                Button { isPresented = false } label: { Image(systemName: "xmark").font(.callout.weight(.semibold)) }
+                    .buttonStyle(LensLabSecondaryButtonStyle())
             }
-
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Toggle("Copy, keep originals", isOn: $isCopying)
-                        .toggleStyle(.switch)
-                    GalleryVaultAlbumsToggle(isOn: $vaultAlbums)
-                        .disabled(!canMoveToVault)
-                    if !canMoveToVault {
-                        Text("SHARP scenes can only move or copy between filesystem albums.")
-                            .font(.caption).foregroundStyle(LensLabTheme.mutedInk)
+                    Toggle("Copy, keep originals", isOn: $isCopying).toggleStyle(.switch)
+                    if hasSharpSceneSelection {
+                        Text("SHARP scenes can only move or copy between filesystem galleries.").font(.caption).foregroundStyle(LensLabTheme.mutedInk)
                     }
-                    if !vaultAlbums, !isCopying, manager.selectedAlbum?.collection?.canPerform(.removeContent) == true {
+                    if !isCopying && manager.selectedAlbum?.collection?.canPerform(.removeContent) == true {
                         Button("Remove from Album", systemImage: "rectangle.stack.badge.minus") {
                             isPresented = false
                             Task { await manager.removeSelectionFromAlbum() }
-                        }
-                        .buttonStyle(LensLabSecondaryButtonStyle())
-                        .disabled(manager.isPerformingOperation || manager.selectedCount == 0)
-                        .accessibilityIdentifier("gallery-grid-remove-from-album")
-                        Text("Keep the originals in Photos without this album membership.")
-                            .font(.caption).foregroundStyle(LensLabTheme.mutedInk)
+                        }.buttonStyle(LensLabSecondaryButtonStyle()).disabled(manager.isPerformingOperation || manager.selectedCount == 0)
+                        Text("Keep the originals in Photos without this album membership.").font(.caption).foregroundStyle(LensLabTheme.mutedInk)
                     }
-            GalleryAlbumSearchField(query: $albumFilter, accessibilityID: "gallery-move-album-search")
-
-            if !vaultAlbums, !recentDestinations.isEmpty {
-                LensLabSection(title: "Recent Destinations", subtitle: "Your three latest successful moves.") {
-                    LazyVStack(spacing: 8) {
-                        ForEach(recentDestinations) { album in
-                            destinationButton(album, accessibilityPrefix: "gallery-recent-destination-")
+                    GalleryAlbumSearchField(query: $albumFilter, accessibilityID: "gallery-move-album-search")
+                    if !recentDestinations.isEmpty {
+                        LensLabSection(title: "Recent Destinations", subtitle: nil) {
+                            LazyVStack(spacing: 8) { ForEach(recentDestinations) { destinationButton($0, accessibilityPrefix: "gallery-recent-destination-") } }
+                                .accessibilityIdentifier("gallery-recent-destination").accessibilityElement(children: .contain)
                         }
                     }
-                    .accessibilityIdentifier("gallery-recent-destination")
-                    .accessibilityElement(children: .contain)
-                }
-            }
-
-            if vaultAlbums, !recentVaultDestinations.isEmpty {
-                LensLabSection(title: "Recent Destinations", subtitle: "Your three latest successful moves.") {
-                    ForEach(recentVaultDestinations, id: \.id) { album in
-                        Button { chooseVaultAlbum(album) } label: { Label(album.title, systemImage: "lock.fill") }
-                            .buttonStyle(LensLabSecondaryButtonStyle())
-                            .accessibilityIdentifier("gallery-recent-vault-destination-" + album.id)
-                    }
-                }
-            }
-
-            LensLabSection(
-                title: "New Album", subtitle: "Create a destination album and move the selected media there."
-            ) {
-                HStack(spacing: 10) {
-                    TextField("Album name", text: $newAlbumName)
-                        .textFieldStyle(.roundedBorder)
-
-                    Button {
-                        let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if vaultAlbums {
-                            chooseVaultAlbum(vaultDestinations.first { $0.title == name }
-                                ?? GalleryVaultAlbum(id: "vault-album:" + UUID().uuidString, title: name, position: nil))
-                        } else if isCopying || hasFilesystemSelection {
-                            transferSelection(to: nil, newName: name)
-                        } else {
-                            isPresented = false
-                            Task { await manager.moveSelectionToNewAlbum(named: name) }
-                        }
-                    } label: {
-                        Label(isCopying ? "Create & Copy" : "Create & Move", systemImage: "rectangle.stack.badge.plus")
-                    }
-                    .buttonStyle(LensLabPrimaryButtonStyle())
-                    .disabled(
-                        newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || manager.isPerformingOperation
-                            || !canMoveToVault
-                            || GalleryRecycleBin.isRecycleBinTitle(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)))
-                }
-            }
-
-            LensLabSection(title: "Existing Albums", subtitle: "Filter by album name, then choose a destination.") {
-                if vaultAlbums && vault.isUnlocked {
-                    ForEach(vaultDestinations.filter { album in
-                        (albumFilter.isEmpty || album.title.localizedStandardContains(albumFilter))
-                            && !recentVaultDestinations.contains(where: { $0.id == album.id })
-                    }, id: \.id) { album in
-                        Button { chooseVaultAlbum(album) } label: {
-                            Label(album.title, systemImage: "lock.fill")
-                        }
-                        .buttonStyle(LensLabSecondaryButtonStyle())
-                        .accessibilityIdentifier("gallery-move-vault-destination-" + album.id)
-                    }
-                    if vaultDestinations.isEmpty { Text("Create a Private Vault album above.") }
-                } else if destinationAlbums.isEmpty {
-                    Text(
-                        albumFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "No other albums are available."
-                            : "No albums match that filter."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(LensLabTheme.mutedInk)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(spacing: 8) {
-                            ForEach(destinationAlbums) { album in
-                                destinationButton(album, accessibilityPrefix: "gallery-move-destination-")
+                    if !hasSharpSceneSelection && manager.hasPhotoAccess {
+                        LensLabSection(title: "New Photos Album", subtitle: nil) {
+                            HStack(spacing: 10) {
+                                TextField("Album name", text: $newAlbumName).textFieldStyle(.roundedBorder)
+                                Button {
+                                    let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !name.isEmpty else { return }
+                                    if isCopying || hasFilesystemSelection { transferSelection(to: nil, newName: name) }
+                                    else { isPresented = false; Task { await manager.moveSelectionToNewAlbum(named: name) } }
+                                } label: { Label(isCopying ? "Create & Copy" : "Create & Move", systemImage: "rectangle.stack.badge.plus") }
+                                .buttonStyle(LensLabPrimaryButtonStyle())
+                                .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || GalleryRecycleBin.isRecycleBinTitle(newAlbumName) || manager.isPerformingOperation)
                             }
                         }
                     }
-                    .frame(maxHeight: 320)
-                }
-            }
-        }
-                }
-            }
-        .padding(18)
-        .frame(width: 580, height: 680)
-        .galleryLightBackdrop(cornerRadius: 24)
-        .task(id: vault.isUnlocked && !vault.isBusy) {
-            guard vault.isUnlocked, !vault.isBusy else { return }
-            let destinations = await vault.albumDestinations()
-            guard vault.isUnlocked, !Task.isCancelled else { return }
-            vaultDestinations = destinations
-        }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked { vaultDestinations = []; vaultAlbums = false; albumFilter = ""; newAlbumName = "" }
-        }
-    }
-
-    private func chooseVaultAlbum(_ album: GalleryVaultAlbum) {
-        guard vault.isUnlocked, canMoveToVault else { return }
-        if let items = try? manager.selectedMediaItems(), items.contains(where: { $0.filesystemRecord != nil }) || isCopying {
-            Task {
-                do {
-                    for item in items {
-                        if isCopying { try await GalleryFilesystemTransfer.copy(item: item, to: album) }
-                        else { try await GalleryFilesystemTransfer.move(item: item, to: album) }
+                    LensLabSection(title: "Existing Destinations", subtitle: nil) {
+                        if destinationAlbums.isEmpty {
+                            Text(albumFilter.isEmpty ? "No other destinations are available." : "No destinations match that filter.")
+                                .font(.callout).foregroundStyle(LensLabTheme.mutedInk).frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ScrollView(.vertical, showsIndicators: true) {
+                                LazyVStack(spacing: 8) { ForEach(destinationAlbums) { destinationButton($0, accessibilityPrefix: "gallery-move-destination-") } }
+                            }.frame(maxHeight: 320)
+                        }
                     }
-                    await manager.loadAlbums()
-                } catch {
-                    await manager.loadAlbums()
-                    manager.errorMessage = error.localizedDescription
                 }
             }
-        } else { moveToVault(album) }
-        isPresented = false
+        }
+        .padding(18).frame(width: 580, height: 680).galleryLightBackdrop(cornerRadius: 24)
+        .onAppear {
+            hasSharpSceneSelection = hasFilesystemSelection && manager.selectedIndexes.contains {
+                manager.mediaItem(at: $0)?.isSharpScene == true
+            }
+        }
     }
 }
 
@@ -2552,71 +2175,42 @@ extension View {
 
 struct GalleryAlbumDeletionSheet: View {
     let plan: GalleryAlbumDeletionPlan
-    var isRecoveryReview = false
     var completed: () -> Void = {}
-    @ObservedObject private var vault = GalleryVaultService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
+    @State private var isDeleting = false
 
     var body: some View {
-        ScrollView {
         VStack(alignment: .leading, spacing: 18) {
             Text("Delete “\(plan.title)”?").font(.title2)
-            if isRecoveryReview {
-                if plan.hadPhotosAlbum || vault.pendingAlbumDeletion?.plan.hadPhotosAlbum == false {
-                    Text(plan.hadPhotosAlbum
-                         ? "The Photos album still exists. Keep Album clears the interrupted request without changing the album or its vault items."
-                         : "This vault-only album has not been removed. Keep Album clears the interrupted request without changing its items or memberships.")
-                    Button("Keep Album") {
-                        Task { @MainActor in
-                            do { try await vault.keepInterruptedAlbum(); dismiss() }
-                            catch { self.error = error.localizedDescription }
-                        }
-                    }
-                    .buttonStyle(LensLabSecondaryButtonStyle())
-                    .accessibilityIdentifier("gallery-album-delete-keep")
-                } else {
-                    Text("The Photos album is already gone. Its remaining vault files were kept. Choose below to finish the vault cleanup; the Photos change cannot be undone here.")
-                }
-            }
-            Text("\(plan.photoIDs.count) Photos items and \(plan.visibleVaultCount) vault items.")
+            Text("This album contains \(plan.photoIDs.count) Photos items. \(plan.sharedPhotoCount) also belong to other albums.")
                 .accessibilityIdentifier("gallery-album-delete-counts")
-            Text("\(plan.sharedPhotoCount) Photos items and \(plan.visibleVaultCount - plan.recycledVaultIDs.count) vault items also belong to other albums and will stay there.")
             Button("Delete Album Only") { perform(includingItems: false) }
-                .buttonStyle(LensLabSecondaryButtonStyle())
-                .accessibilityIdentifier("gallery-album-delete-only")
-            Text("Photos items stay in your library. Vault items stay private. Items with no other album appear in Unfiled. Restore will not recreate this album.")
-                .font(.callout)
-            Button("Delete Album and Items", role: .destructive) { perform(includingItems: true) }
-                .buttonStyle(LensLabPrimaryButtonStyle())
-                .accessibilityIdentifier("gallery-album-delete-items")
-            Text("\(plan.photoIDs.count) Photos items move to this app's Recycle Bin. \(plan.recycledVaultIDs.count) vault items with no other album move to Private Vault Recycle Bin. The other \(plan.visibleVaultCount - plan.recycledVaultIDs.count) shared vault items stay in their albums.")
-                .font(.callout)
+                .buttonStyle(LensLabSecondaryButtonStyle()).accessibilityIdentifier("gallery-album-delete-only")
+            Text("The photos stay in your library and in any other albums.").font(.callout)
+            Button("Delete Album and Move Items to Recycle Bin", role: .destructive) { perform(includingItems: true) }
+                .buttonStyle(LensLabPrimaryButtonStyle()).accessibilityIdentifier("gallery-album-delete-items")
+            Text("All items in this album move to the app’s Recycle Bin. They stay in your Photos library.").font(.callout)
                 .accessibilityIdentifier("gallery-album-delete-warning")
-            if vault.isBusy { ProgressView("Deleting album…") }
             if let error { Text(error).foregroundStyle(.red) }
+            if isDeleting { ProgressView("Deleting album…") }
             Button("Cancel") { dismiss() }.buttonStyle(LensLabSecondaryButtonStyle())
         }
-        .padding(24)
-        }
-        .scrollIndicators(.visible)
-        .frame(width: 600, height: 720)
-        .foregroundStyle(LensLabTheme.ink)
-        .galleryLightBackdrop(cornerRadius: 24)
-        .disabled(vault.isBusy)
-        .onDisappear { vault.isReviewingAlbumDeletion = false }
-        .onChange(of: vault.isUnlocked) { _, unlocked in
-            if !unlocked { dismiss() }
-        }
+        .disabled(isDeleting)
+        .interactiveDismissDisabled(isDeleting)
+        .padding(24).frame(width: 600).foregroundStyle(LensLabTheme.ink).galleryLightBackdrop(cornerRadius: 24)
     }
 
     private func perform(includingItems: Bool) {
+        guard !isDeleting else { return }
+        isDeleting = true
         Task { @MainActor in
+            defer { isDeleting = false }
             do {
-                try await vault.deleteAlbum(plan, includingItems: includingItems)
+                try await GalleryRecycleBin.deleteAlbum(plan, includingItems: includingItems)
                 completed()
                 dismiss()
-            } catch { if plan.vaultRecords.isEmpty || vault.isUnlocked { self.error = error.localizedDescription } }
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

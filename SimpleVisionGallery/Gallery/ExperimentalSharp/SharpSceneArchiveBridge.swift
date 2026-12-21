@@ -16,8 +16,6 @@ nonisolated enum SharpSceneArchiveAdapter {
         case hemisphere180(HemisphereLayerAsset)
     }
 
-    static var isAvailable: Bool { true }
-
     static func readThumbnail(from url: URL) throws -> UIImage? {
         UIImage(data: try SharpSceneArchive.readThumbnail(from: url))
     }
@@ -75,9 +73,6 @@ struct SharpSceneArchivePreview: View {
                     Text(record.filename).font(.headline).lineLimit(2)
                     if loading { ProgressView("Opening scene…") }
                     if let failure { Text(failure) }
-                    if !SharpSceneArchiveAdapter.isAvailable {
-                        Text("Scene playback isn’t available in this version.").foregroundStyle(.secondary)
-                    }
                 }
             }
         }
@@ -85,13 +80,9 @@ struct SharpSceneArchivePreview: View {
             portal = nil
             failure = nil
             preview = nil
-            guard SharpSceneArchiveAdapter.isAvailable else { return }
             loading = true
             defer { loading = false }
             do {
-                let thumbnail = try? await SharpSceneArchiveBridge.thumbnail(record)
-                try Task.checkCancellation()
-                preview = thumbnail
                 let scene = try await SharpSceneArchiveBridge.load(record)
                 try Task.checkCancellation()
                 switch scene {
@@ -106,7 +97,10 @@ struct SharpSceneArchivePreview: View {
                     }
                 }
             } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
+                guard !Task.isCancelled else { return }
+                failure = error.localizedDescription
+                let thumbnail = try? await SharpSceneArchiveBridge.thumbnail(record)
+                if !Task.isCancelled { preview = thumbnail }
             }
         }
     }

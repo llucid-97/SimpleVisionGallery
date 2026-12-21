@@ -160,7 +160,7 @@ struct GallerySettingsView: View {
                         .accessibilityIdentifier("svt-gallery-auto-hide-empty")
 
                         DisclosureGroup("Visibility details") {
-                            Text("While unlocked, empty albums appear in Hidden. Unhide one to keep it visible. Albums with no Photos items are hidden while the vault is locked. Albums you hide yourself stay hidden when auto-hide is off.")
+                            Text("Empty albums appear in Hidden. Unhide an album to keep it visible. Albums you hide yourself stay hidden when auto-hide is off.")
                                 .font(.callout)
                                 .foregroundStyle(LensLabTheme.mutedInk)
                                 .fixedSize(horizontal: false, vertical: true)

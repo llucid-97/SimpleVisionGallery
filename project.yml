@@ -46,7 +46,7 @@ targets:
     type: app-extension
     platform: visionOS
     sources:
-      - path: SimpleVisionGallery/Gallery/GalleryVaultInbox.swift
+      - path: SimpleVisionGallery/Gallery/GalleryShareInbox.swift
       - path: SimpleVisionGallery/Gallery/GalleryLeasedStaging.swift
       - path: GalleryShareExtension
         excludes:

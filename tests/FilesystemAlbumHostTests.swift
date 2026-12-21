@@ -24,6 +24,19 @@ import Foundation
         precondition(initial.count == 1 && initial[0].isBuiltInPreCooked && initial[0].isAvailable)
         let a = try await store.addFolder(source)
         let b = try await store.addFolder(target)
+        let nested = try await store.createSubfolder(named: "Created by Gallery", in: a.id)
+        precondition(nested.deletingLastPathComponent().standardizedFileURL == source.standardizedFileURL)
+        precondition(files.fileExists(atPath: nested.path))
+        for invalid in ["", "..", ".hidden", "../escape", "nested/escape", "nested\\escape"] {
+            do {
+                _ = try await store.createSubfolder(named: invalid, in: a.id)
+                preconditionFailure("Unsafe subfolder name was accepted: \(invalid)")
+            } catch { }
+        }
+        do {
+            _ = try await store.createSubfolder(named: "Created by Gallery", in: a.id)
+            preconditionFailure("An existing subfolder was overwritten")
+        } catch { }
         let items = try await store.records(in: a.id)
         precondition(items.count == supported.count && Set(items.map(\.filename)) == Set(supported), "Indexed files \(items.map(\.relativePath))")
         precondition(items.filter { $0.mediaKind == .video }.count == 3)
@@ -34,7 +47,7 @@ import Foundation
         let reindexed = try await reopened.records(in: a.id)
         precondition(Set(reindexed.map(\.id)) == Set(items.map(\.id)))
         typealias Policy = GalleryFilesystemTransferPolicy
-        let stores: [Policy.Store] = [.photos, .vault, .filesystem]
+        let stores: [Policy.Store] = [.photos, .filesystem]
         for from in stores {
             for to in stores {
                 precondition(Policy.allows(.photo, from: from, to: to))

@@ -14,7 +14,7 @@ update=block('    func updatePrefetchDemand(owner:')
 remove=block('    private func removeDemandKeys(') if '    private func removeDemandKeys(' in s else 'private func removeDemandKeys(where shouldRemove: (String) -> Bool) { for (owner,keys) in demands { demands[owner] = keys.filter { !shouldRemove($0) } } }'
 outcome=block('    private func recordVideoPrerollOutcome(')
 upgrade=block('    private func upgradeNearestVideoPreroll()')
-slot_changed=block('    private func prefetchVideoSlotDidChange(consumedKey:')
+slot_changed=block('    private func videoPrerollDidChange(consumedKey:')
 code='''
 import Foundation
 enum PHAssetMediaType { case image, video }
@@ -24,7 +24,7 @@ final class GalleryPreparedVideo { var hasPrerolledPlayer = false }
 @MainActor final class GallerySceneCache {
  enum GalleryVideoPrerollOutcome { case scheduled, alreadyPrepared, slotUnavailable }
  static let shared=GallerySceneCache()
- static let prefetchVideoSlotDidChange=Notification.Name("testVideoSlotChanged")
+ static let videoPrerollDidChange=Notification.Name("testVideoSlotChanged")
  var videoPrerollSlotAvailable=true
  static func key(for item:GalleryMediaItem)->String { item.localIdentifier }
  var video: GalleryPreparedVideo?
@@ -67,15 +67,15 @@ final class GalleryPreparedVideo { var hasPrerolledPlayer = false }
  SLOT_CHANGED
  func run() {
  let a=UUID(),b=UUID()
- updatePrefetchDemand(owner:a, orderedKeys:["photos:a","vault:b"])
+ updatePrefetchDemand(owner:a, orderedKeys:["photos:a","filesystem:b"])
  precondition(demands.count==1 && notifications==0)
- updatePrefetchDemand(owner:a, orderedKeys:["photos:a","vault:b"])
+ updatePrefetchDemand(owner:a, orderedKeys:["photos:a","filesystem:b"])
  precondition(notifications==0,"unchanged owner count must not notify")
- updatePrefetchDemand(owner:b, orderedKeys:["vault:c"])
+ updatePrefetchDemand(owner:b, orderedKeys:["filesystem:c"])
  precondition(demands.count==2 && notifications==1)
- removeDemandKeys { $0.hasPrefix("vault:") }
- precondition(demands.count==1 && demands[a]==["photos:a"] && demands[b]==nil, "vault lock must drop empty owners")
- precondition(notifications==2,"capacity must be rebalanced after lock")
+ removeDemandKeys { $0.hasPrefix("filesystem:") }
+ precondition(demands.count==1 && demands[a]==["photos:a"] && demands[b]==nil, "source invalidation must drop empty owners")
+ precondition(notifications==2,"capacity must be rebalanced after source removal")
  updatePrefetchDemand(owner:a, orderedKeys:[])
  precondition(demands.isEmpty && notifications==2,"window close releases its share")
  let key="video-shared", firstOwner=Probe(), sibling=Probe(), sharedVideo=GalleryPreparedVideo()
@@ -90,10 +90,10 @@ final class GalleryPreparedVideo { var hasPrerolledPlayer = false }
  sibling.recordVideoPrerollOutcome(.alreadyPrepared,key:key)
  precondition(!sibling.attemptedVideoPrerolls.contains(key),"alreadyPrepared belongs to the sibling's warm reservation, not this owner's attempt")
  GallerySceneCache.shared.releaseVideoPreroll()
- firstOwner.prefetchVideoSlotDidChange(consumedKey:key)
+ firstOwner.videoPrerollDidChange(consumedKey:key)
  precondition(firstOwner.attemptedVideoPrerolls.contains(key) && sharedVideo.hasPrerolledPlayer,"consumption by a sibling must release A's attempt so A can rewarm its still-demanded item")
  GallerySceneCache.shared.releaseVideoPreroll()
- firstOwner.prefetchVideoSlotDidChange()
+ firstOwner.videoPrerollDidChange()
  precondition(firstOwner.attemptedVideoPrerolls.contains(key) && !sharedVideo.hasPrerolledPlayer,"an ordinary failed release must not trigger an automatic preroll loop")
  print("PASS: owner registration, shared demand, consumed-player retry and bounded failure")
  }

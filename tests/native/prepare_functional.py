@@ -10,8 +10,6 @@ for source in ['FunctionalApp.swift','QueueFunctionalChecks.swift','NativeAutoQu
 (a/'TraceStubs.swift').write_text('''import Foundation
 @MainActor final class CoreTrace {
  static let shared=CoreTrace()
- var delayVaultVideo=false
- var delayedVaultVideoStarted=false
  func register(session:UUID,media:GalleryViewerMedia) {}
  func unregister(session:UUID) {}
  var delayedImageKey:String?
@@ -24,16 +22,8 @@ for source in ['FunctionalApp.swift','QueueFunctionalChecks.swift','NativeAutoQu
  func loadStart(key:String,mode:String) {}\n func loadEnd(key:String,success:Bool,owner:ObjectIdentifier) { if success { finishedOwners[key,default:[]].insert(owner) } }\n func didPrefetch(key:String) {}\n}
 @MainActor final class NativeAutoTimings { static let shared=NativeAutoTimings(); var readySessions=Set<UUID>() }
 ''')
-p=g/'GalleryRecycleBin.swift';s=p.read_text();needle='    nonisolated static let title = "Recycle Bin"';assert s.count(needle)==1
+p=g/'GalleryPhotoAlbumOperations.swift';s=p.read_text();needle='    nonisolated static let title = "Recycle Bin"';assert s.count(needle)==1
 s=s.replace(needle,'    nonisolated static let title = "Generated Core Bin '+uuid.uuid4().hex+'"',1);p.write_text(s)
-p=g/'GalleryVaultStorage.swift';s=p.read_text();needle='                    } catch { break }\n                }\n            }';assert s.count(needle)==1
-s=s.replace(needle,'''                    } catch { break }
-                }
-                // Fixture-only delay after one completed item enables lock mid-batch.
-                if index == 0 { try? await Task.sleep(for: .seconds(2)) }
-            }''',1)
-p.write_text(s+'\n'+(here/'VaultFunctionalHooks.swift.txt').read_text())
-p=g/'GalleryManager.swift';p.write_text(p.read_text()+'\nextension GalleryManager { func proofHoldPhotoRefresh(_ hold: Bool) { vaultChanges.setBusy(hold) } }\n')
 p=g/'GalleryViewerWindows.swift';s=p.read_text();needle='    func attach(';assert s.count(needle)==1;s=s.replace(needle,'''    func proofAttachedCount(for sessionIDs: Set<UUID>) -> Int {
         sceneWindows.values.filter { !sessionIDs.isDisjoint(with: $0.sessionIDs) }.count
     }

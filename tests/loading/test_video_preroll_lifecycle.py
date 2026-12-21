@@ -167,19 +167,14 @@ final class AVPlayer {
     }
 }
 
-@MainActor final class GalleryVaultStorage {
-    static let shared = GalleryVaultStorage()
-    func releasePlaintext(_ url: URL) -> Bool { true }
-}
-
 '''
 # Production posts use NotificationCenter; map that platform notification to a counter.
 cache_methods = cache_methods.replace(
-    "NotificationCenter.default.post(name: Self.prefetchVideoSlotDidChange, object: nil)",
+    "NotificationCenter.default.post(name: Self.videoPrerollDidChange, object: nil)",
     "postSlotChange()"
 )
 cache_methods = cache_methods.replace(
-    'NotificationCenter.default.post(name: Self.prefetchVideoSlotDidChange, object: nil,\n            userInfo: consumed ? ["consumedKey": key] : nil)',
+    'NotificationCenter.default.post(name: Self.videoPrerollDidChange, object: nil,\n            userInfo: consumed ? ["consumedKey": key] : nil)',
     'postSlotChange(consumedKey: consumed ? key : nil)'
 )
 cache_methods = cache_methods.replace("func scheduleVideoPreroll(", "fileprivate func scheduleVideoPreroll(")
@@ -205,6 +200,7 @@ cache_stub = r'''enum GalleryViewerPreferences {
     var demands: [UUID: [String]] = [:]
     var retainedPrefetch: [String: Retained] = [:]
     static let prefetchOwnersDidChange = Notification.Name("probeOwnersChanged")
+    static let videoPrerollDidChange = Notification.Name("probeVideoPreroll")
     private(set) var slotNotifications = 0
     private(set) var lastConsumedKey: String?
     func postSlotChange(consumedKey: String? = nil) {
@@ -349,9 +345,9 @@ func tick(_ ms: UInt64 = 30) async { try? await Task.sleep(for: .milliseconds(ms
     check(sameVideo.hasPrerolledPlayer, "old attempt cannot discard new player's prepared state")
     check(oldPlayer.prerollCallbacksDelivered == 1, "old late completion was delivered exactly once")
 
-    // One shared cache reservation serializes speculative players across photo and vault keys.
+    // One shared cache reservation serializes speculative players across across windows.
     let secondVideo = GalleryPreparedVideo(asset: AVAsset(prerollDelay: 30))
-    check(cache.scheduleVideoPreroll(secondVideo, key: "vault:other", owner: UUID()) == .slotUnavailable, "global single slot spans photos and vault")
+    check(cache.scheduleVideoPreroll(secondVideo, key: "filesystem:other", owner: UUID()) == .slotUnavailable, "global single slot spans windows")
     let beforeConsumption = cache.slotNotifications
     _ = sameVideo.takePrerolledPresentation()
     check(cache.lastConsumedKey == "photo:same", "successful consumption identifies the key that remaining owners may warm again")
@@ -374,7 +370,7 @@ func tick(_ ms: UInt64 = 30) async { try? await Task.sleep(for: .milliseconds(ms
           "different-key sibling cannot keep an orphaned warm slot")
     cache.clearSpeculativeVideoPreroll()
     check(cache.videoPrerollReservation == nil, "clear releases global reservation")
-    print("PASS: readiness, paused/muted warming, timeout/failure fallback, take/reset, independent second consumer, completion exactly-once, UUID stale-cleanup race, and shared Photos/vault slot")
+    print("PASS: readiness, paused/muted warming, timeout/failure fallback, take/reset, independent second consumer, completion exactly-once, UUID stale-cleanup race, and shared single-slot video preroll")
 }
 
 @MainActor extension GalleryPreparedVideo {

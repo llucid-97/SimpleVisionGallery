@@ -17,19 +17,11 @@ The viewer’s Recycle Bin action immediately moves an item out of its current a
 
 PhotoKit can retrieve assets stored on the device or in iCloud Photos. If an original is stored in iCloud, Apple’s Photos service may download it when Gallery requests it. See [PhotoKit](https://developer.apple.com/documentation/PhotoKit) and Apple’s [Photos privacy guidance](https://developer.apple.com/documentation/PhotoKit/delivering-an-enhanced-privacy-experience-in-your-photos-app).
 
-## Private Vault
+## Folders and sharing
 
-Private Vault stores media, small cached previews and its recorded parent album information encrypted inside the app on this device. Device authentication unlocks access for the app session. Switching apps does not lock the vault. It locks when you choose Lock or when the device’s protected data becomes unavailable, including when the device locks. Private items then appear in Gallery’s lists and slideshows; locking clears those presentations and temporary viewing files. Gallery reports a cleanup failure and refuses another unlock until temporary files can be cleared.
+Gallery remembers the folders you link. Unlinking keeps your files. Files in the app’s Documents directory, including Pre-Cooked Scenes, are visible in Files. Back them up before deleting the app. Linked providers may sync changes. Deleting a file can be permanent if Trash is unavailable.
 
-Moving to the vault saves and verifies copies before asking Photos to delete originals. For a batch, one deletion request covers only the successfully saved items. Deletion may sync to other devices through iCloud Photos, and Recently Deleted can retain originals and their storage space. Edited photos and non-Live videos are saved as originals only. Their edits are discarded once they leave Photos; result counts say how many. Unedited items retain all resources, including Live Photo pairs. Edited Live Photos, missing or multiple originals, other unsupported items and unfinished copies stay in Photos.
-
-The vault does not sync or have a backup. Deleting the app, losing this device, or removing the device passcode can make private items unrecoverable. Restore important items to Photos before doing any of these. Restoring creates new Photos items; exact original identifiers, editing history and order in every album are not guaranteed. Missing parent albums are recreated by their saved name, reusing an editable regular album with that exact name when possible. A non-editable parent album requires an explicit choice before restoration can omit it. Recycle Bin membership is not restored.
-
-Private media and vault keys are not sent to the developer. Vault metadata, including original filenames and album names, is encrypted on disk. Existing album names in the Photos library remain unchanged.
-
-Deleting a private item moves it into the encrypted vault Recycle Bin without changing Photos or removing its encrypted media. Binned private items appear only in Recycle Bin while unlocked. Put Back restores their recorded memberships, or Unfiled if none remain. Permanent deletion from the bin requires confirmation and removes only the chosen vault item. Restoring to Photos omits bin membership. Empty Bin and selected permanent deletion include unlocked vault items as well as Photos items. Review freezes the exact targets. Photos asks for its own deletion approval; if it is cancelled or fails, the vault items are kept. Vault-only deletion needs no Photos import or Photos deletion prompt.
-
-Deleting an album in Gallery can keep its items or move its Photos items to the app's Recycle Bin. The second choice moves vault items whose only membership is that album into the vault Recycle Bin; vault items shared with other albums are kept. Counts appear before confirmation. An album deliberately deleted in Gallery is removed from vault memberships and is not recreated on restore. An encrypted operation intent protects interrupted membership changes and is removed when the operation finishes.
+When you move a photo or video to a folder, Gallery saves a copy before asking Photos to delete the original. Shared items sent to a folder wait in shared app storage until you choose a destination in Gallery.
 
 ## Information collection and sharing
 
@@ -39,7 +31,7 @@ The app stores preferences such as album sorting, thumbnail size, spatial lookah
 
 ## Your choices
 
-You can change Photos access in visionOS Settings. You can turn off looping with the viewer’s loop button and set the spatial lookahead to zero in Gallery Settings. Removing the app removes its app-local preferences and local vault files. Restore private media to Photos first. Photos changes follow the behavior of your Photos library and iCloud settings.
+You can change Photos access in visionOS Settings. You can turn off looping with the viewer’s loop button and set the spatial lookahead to zero in Gallery Settings. Removing the app removes its app-local preferences and files in its Documents directory. Back up any files you want to keep first. Photos changes follow the behavior of your Photos library and iCloud settings.
 
 ## Contact
 

@@ -40,7 +40,6 @@ struct GalleryThumbnail: View {
         .onAppear(perform: loadThumbnail)
         .onDisappear {
             cancelRequest()
-            if item.vaultRecord != nil { image = nil }
         }
         .onChange(of: item.cacheKey) {
             image = nil
@@ -49,20 +48,6 @@ struct GalleryThumbnail: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
             if item.photosAsset != nil {
-                cancelRequest()
-                image = nil
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultWillLock)) { _ in
-            if item.vaultRecord != nil {
-                cancelRequest()
-                image = nil
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .galleryVaultDidHideItems)) { note in
-            let ids = note.userInfo?["sourceIdentifierSet"] as? Set<String>
-                ?? Set(note.userInfo?["sourceIdentifiers"] as? [String] ?? [])
-            if ids.contains(item.localIdentifier) {
                 cancelRequest()
                 image = nil
             }
@@ -100,45 +85,6 @@ struct GalleryThumbnail: View {
                 } catch { /* Keep the placeholder for offline or unreadable media. */ }
             }
             return
-        }
-        guard let record = item.vaultRecord, record.mediaType == PHAssetMediaType.image.rawValue,
-              let resource = GalleryVaultResourceSelection.displayResource(for: record) else { return }
-        thumbnailTask = Task { @MainActor in
-            defer { if requestGeneration == generation { thumbnailTask = nil } }
-            do {
-                try await GalleryThumbnailGate.shared.acquire()
-                defer { GalleryThumbnailGate.shared.release() }
-                let storage = GalleryVaultStorage.shared
-                if let data = try await storage.thumbnail(recordID: record.id, resourceID: resource.id),
-                   let cached = UIImage(data: data) {
-                    try Task.checkCancellation()
-                    guard requestGeneration == generation, storage.isUnlocked else { return }
-                    image = cached
-                    return
-                }
-                let url = try await storage.decryptResource(recordID: record.id, resourceID: resource.id)
-                defer { GalleryVaultStorage.shared.releasePlaintext(url) }
-                try Task.checkCancellation()
-                let thumbnail = await Task.detached(priority: .utility) { () -> UIImage? in
-                    let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-                    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
-                    let options = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 320,
-                        kCGImageSourceShouldCacheImmediately: true,
-                    ] as CFDictionary
-                    return CGImageSourceCreateThumbnailAtIndex(source, 0, options).map(UIImage.init(cgImage:))
-                }.value
-                try Task.checkCancellation()
-                guard requestGeneration == generation, GalleryVaultStorage.shared.isUnlocked else { return }
-                image = thumbnail
-                if let data = thumbnail?.jpegData(compressionQuality: 0.75) {
-                    await storage.cacheThumbnail(data, recordID: record.id, resourceID: resource.id)
-                }
-            } catch {
-                // An unavailable or locked item keeps its neutral placeholder.
-            }
         }
     }
 
@@ -181,7 +127,7 @@ struct GalleryThumbnail: View {
     }
 }
 
-/// Avoid decrypting dozens of visible thumbnails at once on large albums.
+/// Avoid decoding dozens of visible thumbnails at once on large albums.
 @MainActor
 private final class GalleryThumbnailGate {
     static let shared = GalleryThumbnailGate()

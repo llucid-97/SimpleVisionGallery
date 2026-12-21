@@ -6,15 +6,10 @@ nonisolated enum GalleryQueuedPhotoDeletion {
     // Validate and stage one Photos transaction, retaining per-item errors for the queue.
     static func execute(_ requests: [GalleryDeleteRequest]) async -> [UUID: Error] {
         var failures: [UUID: Error] = [:]
-        let photos = requests.filter {
-            if case .photos = $0.target, $0.action != .putBack { return true }
-            failures[$0.id] = PhotoDeleteError.unsupportedTarget
-            return false
-        }
-        for group in Dictionary(grouping: photos, by: \.itemID).values where group.count > 1 {
+        for group in Dictionary(grouping: requests, by: \.itemID).values where group.count > 1 {
             for request in group { failures[request.id] = PhotoDeleteError.duplicateAsset }
         }
-        let candidates = photos.filter { failures[$0.id] == nil }
+        let candidates = requests.filter { failures[$0.id] == nil }
         guard !candidates.isEmpty else { return failures }
 
         var itemErrors: [UUID: Error] = [:]
@@ -71,7 +66,7 @@ nonisolated enum GalleryQueuedPhotoDeletion {
                         guard binChange != nil else { return false }
                         guard case .photos(_, let sourceID) = request.target, let sourceID else { return true }
                         return sourceChanges[sourceID] != nil
-                    case .putBack, .moveToPhotos, .moveToVault, .removeFromAlbum: return false
+                    case .moveToPhotos, .removeFromAlbum: return false
                     case .permanent: return true
                     }
                 }
@@ -91,7 +86,7 @@ nonisolated enum GalleryQueuedPhotoDeletion {
                         if case .photos(_, let sourceID) = request.target, let sourceID {
                             removals[sourceID, default: []].append(asset)
                         }
-                    case .putBack, .moveToPhotos, .moveToVault, .removeFromAlbum: continue
+                    case .moveToPhotos, .removeFromAlbum: continue
                     case .permanent:
                         // Exact asset membership is checked again inside this change block.
                         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized,
@@ -152,7 +147,7 @@ nonisolated enum GalleryQueuedPhotoDeletion {
         switch request.action {
         case .recycle:
             guard status == .authorized || status == .limited else { throw PhotoDeleteError.accessRequired }
-        case .putBack, .moveToPhotos, .moveToVault, .removeFromAlbum: throw PhotoDeleteError.unsupportedTarget
+        case .moveToPhotos, .removeFromAlbum: throw PhotoDeleteError.unsupportedTarget
         case .permanent:
             guard status == .authorized else { throw PhotoDeleteError.fullAccessRequired }
         }
@@ -169,7 +164,7 @@ nonisolated enum GalleryQueuedPhotoDeletion {
                 }
                 return (asset, source)
             }
-        case .putBack, .moveToPhotos, .moveToVault, .removeFromAlbum: throw PhotoDeleteError.unsupportedTarget
+        case .moveToPhotos, .removeFromAlbum: throw PhotoDeleteError.unsupportedTarget
         case .permanent:
             guard let bin, GalleryRecycleBin.isRecycleBinTitle(bin.localizedTitle),
                   lookup.contains(asset, in: bin) else { throw PhotoDeleteError.notInBin }

@@ -86,12 +86,40 @@ actor GalleryFilesystemAlbumService {
         try save(all)
     }
 
+    /// Creates a child folder inside a linked gallery and returns its URL.
+    /// The name must be one path component so callers cannot escape the gallery root.
+    func createSubfolder(named name: String, in id: UUID) throws -> URL {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, cleanName != ".", cleanName != "..",
+              !cleanName.contains("/"), !cleanName.contains("\\"),
+              !cleanName.hasPrefix(".") else { throw GalleryFilesystemError.unsupportedFile }
+        let targetAlbum = try album(id)
+        let root = try resolveRoot(targetAlbum).standardizedFileURL
+        let access = root.startAccessingSecurityScopedResource()
+        let scoped = targetAlbum.bookmarkData != nil
+        #if os(macOS)
+        let scopeValid = access || !scoped || FileManager.default.fileExists(atPath: root.path)
+        #else
+        let scopeValid = access || !scoped
+        #endif
+        guard scopeValid else { throw GalleryFilesystemError.accessDenied }
+        defer { if access { root.stopAccessingSecurityScopedResource() } }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw GalleryFilesystemError.unavailableAlbum
+        }
+        let child = root.appendingPathComponent(cleanName, isDirectory: true).standardizedFileURL
+        guard child.deletingLastPathComponent() == root else { throw GalleryFilesystemError.accessDenied }
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        return child
+    }
+
     func removeAlbum(_ id: UUID) throws {
         guard id != GalleryFilesystemAlbum.preCookedID else { throw GalleryFilesystemError.missingAlbum }
         try save(loadStore().filter { $0.id != id })
     }
 
-    func records(in id: UUID) async throws -> [GalleryFilesystemMediaRecord] {
+    func records(in id: UUID, coverOnly: Bool = false) async throws -> [GalleryFilesystemMediaRecord] {
         let album = try album(id)
         let root = try resolveRoot(album)
         let scoped = album.bookmarkData != nil
@@ -104,7 +132,8 @@ actor GalleryFilesystemAlbumService {
         guard scopeValid else { throw GalleryFilesystemError.accessDenied }
         defer { if access { root.stopAccessingSecurityScopedResource() } }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isHiddenKey, .isSymbolicLinkKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey, .typeIdentifierKey]
-        var result = try enumerateRecords(root: root, album: album, keys: keys)
+        var result = try enumerateRecords(root: root, album: album, keys: keys, coverOnly: coverOnly)
+        if coverOnly { return result }
         for index in result.indices where result[index].mediaKind == .video {
             let asset = AVURLAsset(url: result[index].fileURL)
             let time = try? await asset.load(.duration)
@@ -114,7 +143,7 @@ actor GalleryFilesystemAlbumService {
         return result.sorted { $0.creationDate > $1.creationDate }
     }
 
-    private func enumerateRecords(root: URL, album: GalleryFilesystemAlbum, keys: Set<URLResourceKey>) throws -> [GalleryFilesystemMediaRecord] {
+    private func enumerateRecords(root: URL, album: GalleryFilesystemAlbum, keys: Set<URLResourceKey>, coverOnly: Bool) throws -> [GalleryFilesystemMediaRecord] {
         let id = album.id
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in true }) else { return [] }
         var result: [GalleryFilesystemMediaRecord] = []
@@ -144,6 +173,7 @@ actor GalleryFilesystemAlbumService {
             result.append(GalleryFilesystemMediaRecord(id: "filesystem:\(id.uuidString):\(relative)", albumID: id,
                 fileURL: url, filename: url.lastPathComponent, mediaKind: kind, creationDate: created, modificationDate: modified,
                 fileSize: size, pixelWidth: width, pixelHeight: height, duration: duration, albumBookmarkData: album.bookmarkData, relativePath: relative))
+            if coverOnly { break }
         }
         return result
     }

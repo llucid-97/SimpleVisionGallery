@@ -51,9 +51,6 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     @Published private(set) var revision = 0
     @Published private(set) var removedFromPhotos: Set<String> = []
     @Published private(set) var removedFromUnfiled: Set<String> = []
-    @Published private(set) var emptyAlbumIDs: Set<String> = []
-    private var emptyAlbumTask: Task<Set<String>?, Never>?
-
     private struct AlbumRecord {
         var fetch: PHFetchResult<PHAsset>
         var ids: Set<String>
@@ -80,82 +77,7 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     private var snapshotNeedsRebuild = false
     private var observing = false
     private var authorized = false
-    private var vaultBusySubscription: AnyCancellable?
-    private var vaultChanges = GalleryVaultChangeCoalescer()
-    private var vaultRefreshTask: Task<Void, Never>?
-    private var isVaultRebuilding = false
-
-    private override init() {
-        super.init()
-        vaultBusySubscription = GalleryVaultService.shared.$isBusy.sink { [weak self] busy in
-            guard let self else { return }
-            self.vaultChanges.setBusy(busy)
-            if busy {
-                self.vaultRefreshTask?.cancel()
-                if self.isVaultRebuilding {
-                    self.buildGeneration += 1
-                    _ = self.vaultChanges.deferChange()
-                }
-            } else if self.vaultChanges.settling {
-                self.scheduleVaultRefresh()
-            }
-        }
-    }
-
-    /// Manager waits for the single fresh snapshot before it reloads album counts.
-    func waitForVaultChanges() async {
-        await vaultRefreshTask?.value
-    }
-
-    func refreshAlbumEmptiness() async {
-        if !observing {
-            PHPhotoLibrary.shared().register(self)
-            observing = true
-        }
-        emptyAlbumTask?.cancel()
-        let task = Task.detached(priority: .utility) { () -> Set<String>? in
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            guard status == .authorized || status == .limited else { return [] }
-            let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
-            let options = PHFetchOptions()
-            options.fetchLimit = 1
-            var empty = Set<String>()
-            for index in 0..<collections.count {
-                guard !Task.isCancelled else { return nil }
-                let collection = collections.object(at: index)
-                if PHAsset.fetchAssets(in: collection, options: options).firstObject == nil {
-                    empty.insert(collection.localIdentifier)
-                }
-            }
-            return empty
-        }
-        emptyAlbumTask = task
-        if let empty = await task.value, !task.isCancelled {
-            if emptyAlbumIDs != empty { emptyAlbumIDs = empty }
-            emptyAlbumTask = nil
-        }
-    }
-
-    private func scheduleVaultRefresh() {
-        vaultRefreshTask?.cancel()
-        vaultRefreshTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            guard let self, !self.vaultChanges.isBusy else { return }
-            guard self.vaultChanges.drain() else { return }
-            // Finish any delta already queued before the batch began. Changes during
-            // the rebuild request another fresh snapshot instead of replaying deltas.
-            await self.changeTask?.value
-            guard !Task.isCancelled, !self.vaultChanges.isBusy else {
-                _ = self.vaultChanges.deferChange()
-                return
-            }
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            guard status == .authorized || status == .limited else { self.reset(); return }
-            self.isVaultRebuilding = true
-            await self.buildInitialIndex()
-            self.isVaultRebuilding = false
-        }
-    }
+    private var isRebuilding = false
 
     func snapshot(
         for scope: GalleryVirtualScope,
@@ -202,13 +124,13 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     /// A denied read must not repeatedly publish a revision to its own observers.
     private func clearDeniedPhotoStateIfNeeded() {
         let hasState = authorized || assetFetch != nil || collectionFetch != nil || buildTask != nil
-            || isVaultRebuilding || !snapshots.isEmpty || !albums.isEmpty || !assetIDs.isEmpty
+            || isRebuilding || !snapshots.isEmpty || !albums.isEmpty || !assetIDs.isEmpty
             || !assetIsVideo.isEmpty || !indexByID.isEmpty || !albumRefCounts.isEmpty || !binRefCounts.isEmpty
             || canonicalBinID != nil || needsFullRefresh || snapshotNeedsRebuild
             || !removedFromPhotos.isEmpty || !removedFromUnfiled.isEmpty
         authorized = false
         guard hasState else { return }
-        isVaultRebuilding = false
+        isRebuilding = false
         reset()
     }
 
@@ -222,12 +144,9 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
         authorizationGeneration = UUID()
         changeTask?.cancel()
         changeTask = nil
-        vaultRefreshTask?.cancel()
-        vaultRefreshTask = nil
         authorized = false
-        isVaultRebuilding = false
+        isRebuilding = false
         reset()
-        if vaultChanges.deferChange(), !vaultChanges.isBusy { scheduleVaultRefresh() }
     }
 
     /// Call after a local Photos mutation; PhotoKit's observer supplies incremental details.
@@ -247,7 +166,7 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
         guard assetFetch != nil, !changedIDs.isEmpty else { return }
         // A concurrent local move updates the live index immediately. The frozen
         // rebuild must refetch before committing so it cannot erase that move.
-        if isVaultRebuilding { needsFullRefresh = true }
+        if isRebuilding { needsFullRefresh = true }
         membershipGeneration &+= 1
         var touched = Set<String>()
         if let removedAlbumID, var record = albums[removedAlbumID] {
@@ -300,24 +219,16 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     func sourceIndex(forAssetID id: String) -> Int? { indexByID[id] }
 
     func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { await refreshAlbumEmptiness() }
-        if isVaultRebuilding {
+        if isRebuilding {
             // The current rebuild uses a frozen fetch; include any later change.
             needsFullRefresh = true
-            return
-        }
-        if vaultChanges.deferChange() {
-            if !vaultChanges.isBusy { scheduleVaultRefresh() }
             return
         }
         let previous = changeTask
         changeTask = Task { @MainActor [weak self] in
             await previous?.value
             guard !Task.isCancelled, let self else { return }
-            if self.vaultChanges.deferChange() {
-                if !self.vaultChanges.isBusy { self.scheduleVaultRefresh() }
-                return
-            }
+
             guard self.assetFetch != nil else {
                 self.needsFullRefresh = true
                 return
@@ -327,6 +238,8 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     }
 
     private func buildInitialIndex() async {
+        isRebuilding = true
+        defer { isRebuilding = false }
         buildGeneration += 1
         let generation = buildGeneration
         let options = PHFetchOptions()
@@ -841,11 +754,6 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
     }
 
     private func reset() {
-        if !authorized {
-            emptyAlbumTask?.cancel()
-            emptyAlbumTask = nil
-            emptyAlbumIDs = []
-        }
         authorizationGeneration = UUID()
         buildGeneration += 1
         membershipGeneration &+= 1

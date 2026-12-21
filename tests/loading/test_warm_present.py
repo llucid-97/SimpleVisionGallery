@@ -14,7 +14,7 @@ def block(marker):
 load=block('    func load(item asset:')
 code='''
 import Foundation
-struct GalleryMediaItem { var isSharpScene = false;  let localIdentifier:String; let mediaType:Kind; let vaultRecord:Bool?; enum Kind { case video,image } }
+struct GalleryMediaItem { var isSharpScene = false;  let localIdentifier:String; let mediaType:Kind; let photosAsset:Bool?; enum Kind { case video,image } }
 struct GalleryPreparedImage {
  let attemptedSpatial:Bool; let marker:String
  var spatialMode:Mode { attemptedSpatial ? .spatial : .mono }
@@ -23,9 +23,8 @@ struct GalleryPreparedImage {
 final class GalleryPreparedVideo { let isSpatialVideo:Bool; let aspectRatio:Double?; init(_ spatial:Bool,_ ratio:Double?){isSpatialVideo=spatial;aspectRatio=ratio} }
 enum GalleryPrefetchedMedia { case image(GalleryPreparedImage),video(GalleryPreparedVideo) }
 enum GalleryMediaError:Error { case missingMedia }
-@MainActor final class GalleryVaultStorage {static let shared=GalleryVaultStorage();var isUnlocked=true}
 @MainActor final class GalleryPrefetchPriority {var foreground=false}
-enum GalleryMediaRequest { static func value<T>(of task:Task<T,Error>) async throws -> T {try await task.value} }
+enum GalleryPhotosMediaRequest { static func value<T>(of task:Task<T,Error>) async throws -> T {try await task.value} }
 @MainActor final class GallerySceneCache {
  static let shared=GallerySceneCache(); var warm:GalleryPrefetchedMedia?;var completedImage:GalleryPreparedImage?, completedVideo:GalleryPreparedVideo?;var imageCalls=0,videoCalls=0
  static func key(for a:GalleryMediaItem)->String {a.localIdentifier}
@@ -51,7 +50,7 @@ enum GalleryMediaRequest { static func value<T>(of task:Task<T,Error>) async thr
  func presentVideo(_ video:GalleryPreparedVideo,token:UUID) {currentVideo=video;videoMetadata=(video.isSpatialVideo,video.aspectRatio)}
  LOAD
  func run() async {
-  let cache=GallerySceneCache.shared; let photo=GalleryMediaItem(localIdentifier:"p",mediaType:.image,vaultRecord:nil)
+  let cache=GallerySceneCache.shared; let photo=GalleryMediaItem(localIdentifier:"p",mediaType:.image,photosAsset:true)
   cache.warm = .image(GalleryPreparedImage(attemptedSpatial:true,marker:"warm"))
   await load(item:photo,spatialEnabled:true)
   precondition(activeLoad==nil && imageMarker=="warm" && cache.imageCalls==0 && !isLoading,"warm image must complete inline without a foreground task")
@@ -61,21 +60,18 @@ enum GalleryMediaRequest { static func value<T>(of task:Task<T,Error>) async thr
   await second.load(item:photo,spatialEnabled:true)
   precondition(second.activeLoad==nil && second.imageMarker=="shared" && cache.imageCalls==0,"second window must use shared image without task or fetch")
   cache.completedImage=nil
-  let other=GalleryMediaItem(localIdentifier:"q",mediaType:.image,vaultRecord:nil)
+  let other=GalleryMediaItem(localIdentifier:"q",mediaType:.image,photosAsset:true)
   cache.warm = .image(GalleryPreparedImage(attemptedSpatial:false,marker:"mono"))
   await load(item:other,spatialEnabled:true)
   precondition(activeLoad != nil && cache.imageCalls==1 && imageMarker=="fetched","unprepared spatial image must use async path")
-  let vid=GalleryMediaItem(localIdentifier:"v",mediaType:.video,vaultRecord:true)
+  let vid=GalleryMediaItem(localIdentifier:"v",mediaType:.video,photosAsset:nil)
   cache.warm = .video(GalleryPreparedVideo(true,1.5))
   await load(item:vid,spatialEnabled:true)
   precondition(activeLoad==nil && cache.videoCalls==0 && videoMetadata?.0==true && videoMetadata?.1==1.5,"warm video must use its prepared metadata inline")
   let secondVideo=Probe();cache.completedVideo=GalleryPreparedVideo(true,2.0)
   await secondVideo.load(item:vid,spatialEnabled:true)
   precondition(secondVideo.activeLoad==nil && secondVideo.videoMetadata?.1==2.0 && cache.videoCalls==0,"second viewer must reuse active video metadata without task")
-  GalleryVaultStorage.shared.isUnlocked=false
-  await load(item:vid,spatialEnabled:true)
-  precondition(wasCanceled,"locked vault rejects inline presentation")
-  print("PASS: actual load method, inline warm image/video, same-key and second-window reuse, async miss and locked vault")
+  print("PASS: actual load method, inline warm image/video, same-key and second-window reuse, and async miss")
  }
 }
 @main struct Main { @MainActor static func main() async {let probe=Probe();await probe.run()} }
