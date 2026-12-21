@@ -37,7 +37,7 @@ assert "resolvingSymlinksInPath" in filesystem_service
 assert "GalleryUnifiedOrder.sorted" in manager and "manager.selectedIndexes.contains" in grid
 assert "item.filesystemRecord != nil ? \"folder.fill\" : \"photo.on.rectangle.angled\"" in grid
 assert "trashItem(" not in (gallery / "GalleryFilesystemAlbumService.swift").read_text()
-assert "c7391125fbef129698ecf128fdcc50cff74cde38" in (root / "project.yml").read_text()
+assert "401a141217852235f77a72e5aeb8843e73e6e609" in (root / "project.yml").read_text()
 assert "maxSplats: nil" in (gallery / "ExperimentalSharp/ExperimentalSharpCoordinator.swift").read_text()
 
 with tempfile.TemporaryDirectory(prefix="gallery-folders-") as temp:

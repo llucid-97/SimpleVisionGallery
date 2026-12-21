@@ -14,6 +14,13 @@ import SplatCore
 import SwiftUI
 import Synchronization
 import UIKit
+import UniformTypeIdentifiers
+
+private extension ERP180RigPreset {
+    nonisolated var inferenceCount: Int {
+        viewCount + (self == .highPPD ? ERP180Rig.defaultSevenView.count : 0)
+    }
+}
 
 struct BakedSharpPortal: Sendable {
     let conversionID: Int
@@ -963,7 +970,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         cancelReason = nil
         cropIndex.withLock { $0 = -1 }
         let started = ContinuousClock.now
-        ExperimentalSharpDiagnostics.recordERP(.erp_start, [preset.viewCount])
+        ExperimentalSharpDiagnostics.recordERP(.erp_start, [preset.inferenceCount])
         work = Task {
             defer {
                 work = nil
@@ -1011,7 +1018,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                     ExperimentalSharpDiagnostics.recordERP(.erp_error,
                         ExperimentalSharpDiagnostics.errorCodes(error) + [index])
                     if error is SharpGaussianExport.ExportError, index >= 0 {
-                        self.error = "SHARP couldn’t decode crop \(index + 1) of \(preset.viewCount). Try again."
+                        self.error = "SHARP couldn’t decode crop \(index + 1) of \(preset.inferenceCount). Try again."
                     } else {
                         self.error = error.localizedDescription
                     }
@@ -1066,7 +1073,7 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let asset: HemisphereLayerAsset
         do {
             let baker = try await Self.makePortalBaker()
-            asset = try await baker.makeHemisphereLayers(
+            let layers = try await baker.makeHemisphereLayers(
                 sceneURL: sceneURL,
                 camera: camera,
                 options: HemisphereLayerOptions(
@@ -1084,6 +1091,10 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
                     }
                 }
             )
+            try Task.checkCancellation()
+            let png = try? Data(contentsOf: Self.backdropURL(for: sceneURL), options: .alwaysMapped)
+            asset = HemisphereLayerAsset(faces: layers.faces, camera: layers.camera,
+                sourceSplatCount: layers.sourceSplatCount, sourceERPBackdropPNG: png)
         }
         let bakeMs = ExperimentalSharpDiagnostics.elapsed(since: started)
         ExperimentalSharpDiagnostics.recordHemisphereBake(
@@ -1324,7 +1335,17 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         let camera = ply.deletingPathExtension().appendingPathExtension("camera.json")
         let plyBytes = try ply.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let cameraBytes = try camera.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        let bytes = plyBytes + cameraBytes
+        let backdrop = Self.backdropURL(for: ply)
+        var bytes = plyBytes + cameraBytes
+        if FileManager.default.fileExists(atPath: backdrop.path) {
+            let size = try backdrop.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            if bytes + size <= Self.cacheByteLimit {
+                bytes += size
+            } else {
+                // Never reject a full-quality scene solely for the optional background.
+                try FileManager.default.removeItem(at: backdrop)
+            }
+        }
         guard bytes <= Self.cacheByteLimit else { throw GenerationError.sceneTooLarge }
         while let oldest = usageOrder.first, cache.count >= Self.cacheEntryLimit ||
                 cache.values.reduce(bytes, { $0 + $1.bytes }) > Self.cacheByteLimit {
@@ -1390,19 +1411,34 @@ final class ExperimentalSharpCoordinator: NSObject, PHPhotoLibraryChangeObserver
         }
     }
 
+    nonisolated private static func backdropURL(for ply: URL) -> URL {
+        ply.deletingPathExtension().appendingPathExtension("source-erp.png")
+    }
+
     @concurrent
     nonisolated private static func generateERP(image: consuming CGImage, model: URL, directory: URL, preset: ERP180RigPreset,
                                               converter: SharpImageConverter, cropIndex: borrowing Mutex<Int>,
                                               progress: @escaping @Sendable (String) -> Void) async throws -> (URL, Int) {
         try Task.checkCancellation()
         let ply = directory.appendingPathComponent("scene.ply")
+        // Stream the oriented source to protected storage before consuming it.
+        // The model and crop spool never need to retain a second full-size image.
+        let backdrop = backdropURL(for: ply)
+        autoreleasepool {
+            guard let destination = CGImageDestinationCreateWithURL(
+                backdrop as CFURL, UTType.png.identifier as CFString, 1, nil
+            ) else { return }
+            CGImageDestinationAddImage(destination, image, nil)
+            if !CGImageDestinationFinalize(destination) { try? FileManager.default.removeItem(at: backdrop) }
+        }
+        try Task.checkCancellation()
         let result = try await ERP180Pipeline.generate(
             erp: consume image, inputURL: directory.appendingPathComponent("photo"), plyURL: ply,
             model: ERP180ModelMetadata(focalInputRoute: "SplatCore convertToCloud"),
             preset: preset, maxSplats: nil,
             cropWillStart: { index in
                 cropIndex.withLock { $0 = index }
-                progress("Generating crop \(index + 1) of \(preset.viewCount)…")
+                progress("Generating crop \(index + 1) of \(preset.inferenceCount)…")
             },
             cropDidSpool: { index, count, ms in
                 ExperimentalSharpDiagnostics.recordERPCrop(cropIndex: index, cropCount: count, cropMs: ms)

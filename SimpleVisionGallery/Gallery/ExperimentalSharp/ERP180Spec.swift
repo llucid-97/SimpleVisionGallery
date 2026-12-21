@@ -15,10 +15,9 @@ nonisolated enum ERP180Spec {
     static let minOpacitySumPerBin = 0.15
     static let maxBinLogDepthIQR = 0.15
     static let minPairOverlapBins = 64
-    static let maxPairLogRatioIQR = 0.20
-    static let scaleClampRange = 0.5...2.0
+    static let scaleClampRange = 0.05...100.0
     static let featherDeltaRadians = ERP180RigPreset.standard.featherDeltaRadians
-    static let seamDepthDisagreementLog = log(1.10)
+    static let scaleBounds = log(scaleClampRange.lowerBound)...log(scaleClampRange.upperBound)
     static let alphaMin = 1.0 / 255.0
     static let epsilonAlpha = 1e-6
     static let shC0 = 0.28209479177387814
@@ -33,7 +32,7 @@ nonisolated public enum ERP180RigPreset: String, Sendable, CaseIterable, Hashabl
     // Keep the exact unit tangent for the original rig, including its edge tests.
     var t: Double { self == .standard ? 1 : tan(fovRadians / 2) }
     var focalLengthPx: Double { ERP180Spec.principalPoint / t }
-    var featherDeltaRadians: Double { (self == .standard ? 4.0 : 1.5) * .pi / 180 }
+    var featherDeltaRadians: Double { 4.0 * .pi / 180 }
     var views: [ERP180RigView] {
         switch self {
         case .standard: ERP180Rig.defaultSevenView
