@@ -32,7 +32,7 @@ extension GalleryFilesystemAlbumService {
     /// Stages and journals the payload before removing its original file.
     func moveToRecycleBin(_ record: GalleryFilesystemMediaRecord) throws -> GalleryFilesystemMediaRecord {
         let album = try self.album(record.albumID)
-        guard album.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
+        guard album.matches(record) else { throw GalleryFilesystemError.unavailableAlbum }
         let lease = try record.lease()
         defer { withExtendedLifetime(lease) {} }
         let identity = GalleryFileIdentity(lease.url).resourceID
@@ -125,16 +125,9 @@ extension GalleryFilesystemAlbumService {
             throw GalleryFilesystemError.corruptStore
         }
         let album = try self.album(journal.albumID)
-        let root = try resolveRoot(album)
-        let access = root.startAccessingSecurityScopedResource()
-        let scoped = album.bookmarkData != nil
-        #if os(macOS)
-        let valid = access || !scoped || FileManager.default.fileExists(atPath: root.path)
-        #else
-        let valid = access || !scoped
-        #endif
-        guard valid else { throw GalleryFilesystemError.accessDenied }
-        defer { if access { root.stopAccessingSecurityScopedResource() } }
+        let access = try resolveRoot(album)
+        defer { withExtendedLifetime(access) {} }
+        let root = access.root
         let relative = journal.originalRelativePath
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {

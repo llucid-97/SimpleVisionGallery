@@ -23,24 +23,12 @@ actor GalleryFilesystemAlbumService {
                 isBuiltInPreCooked: true, isAvailable: true, lastKnownPathHint: root.path, dateAdded: Date()))
         }
         for index in albums.indices where !albums[index].isBuiltInPreCooked {
-            guard let bookmark = albums[index].bookmarkData else { albums[index].isAvailable = false; continue }
             do {
-                var stale = false
-                let url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                var isDirectory: ObjCBool = false
-                #if os(macOS)
-                let scopeValid = access || FileManager.default.fileExists(atPath: url.path)
-                #else
-                let scopeValid = access
-                #endif
-                let exists = scopeValid && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
-                albums[index].isAvailable = exists
-                if exists {
-                    albums[index].lastKnownPathHint = url.path
-                    if stale { albums[index].bookmarkData = try Self.makeBookmark(for: url) }
-                }
+                let access = try resolveRoot(albums[index])
+                defer { withExtendedLifetime(access) {} }
+                albums[index].isAvailable = true
+                albums[index].lastKnownPathHint = access.root.path
+                if access.stale { albums[index].bookmarkData = try Self.makeBookmark(for: access.parent) }
             } catch { albums[index].isAvailable = false }
         }
         if albums != storedAlbums { try save(albums) }
@@ -49,10 +37,23 @@ actor GalleryFilesystemAlbumService {
 
     private func linkedIdentities(_ albums: [GalleryFilesystemAlbum]) -> [GalleryFileIdentity] {
         albums.compactMap { album in
-            guard let root = try? resolveRoot(album) else { return nil }
-            let access = root.startAccessingSecurityScopedResource()
-            defer { if access { root.stopAccessingSecurityScopedResource() } }
-            return GalleryFileIdentity(root)
+            guard let access = try? resolveRoot(album) else { return nil }
+            return withExtendedLifetime(access) { GalleryFileIdentity(access.root) }
+        }
+    }
+
+    nonisolated private struct LinkedFolders {
+        var paths = Set<String>()
+        var resources = Set<Data>()
+
+        init(_ identities: [GalleryFileIdentity]) {
+            for identity in identities { _ = insert(identity) }
+        }
+
+        mutating func insert(_ identity: GalleryFileIdentity) -> Bool {
+            let newPath = paths.insert(identity.path).inserted
+            let newResource = identity.resourceID.map { resources.insert($0).inserted } ?? true
+            return newPath && newResource
         }
     }
 
@@ -84,27 +85,78 @@ actor GalleryFilesystemAlbumService {
         return try perform(url)
     }
 
-    func addFolders(_ urls: [URL]) throws -> [GalleryFilesystemAlbum] {
-        var all = try albums()
-        let linked = linkedIdentities(all)
-        var knownPaths = Set(linked.map(\.path))
-        var knownIDs = Set(linked.compactMap(\.resourceID))
-        var added: [GalleryFilesystemAlbum] = []
-        for selection in urls {
-            try withSelectedRoot(selection) { url in
-                let identity = GalleryFileIdentity(url)
-                let newPath = knownPaths.insert(identity.path).inserted
-                let newResource = identity.resourceID.map { knownIDs.insert($0).inserted } ?? true
-                guard newPath && newResource else { return }
-                // Create each bookmark while its picker-provided security scope is active.
-                let data = try Self.makeBookmark(for: url)
-                let album = GalleryFilesystemAlbum(id: UUID(), name: url.lastPathComponent, bookmarkData: data,
-                    isBuiltInPreCooked: false, isAvailable: true, lastKnownPathHint: url.path, dateAdded: Date())
-                all.append(album)
-                added.append(album)
+    private static func visibleChildren(of root: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: Array(GalleryFolderAccess.folderKeys), options: [.skipsHiddenFiles])
+            .filter { try GalleryFolderAccess.isVisibleFolder($0) }
+    }
+
+    func inspectFolder(_ selection: URL) throws -> GalleryFolderImport {
+        var known = LinkedFolders(linkedIdentities(try albums()))
+        return try withSelectedRoot(selection) { root in
+            let bookmark = try Self.makeBookmark(for: root)
+            let directories = try Self.visibleChildren(of: root).sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
             }
+            let picked = GalleryFolderChoice(name: root.lastPathComponent,
+                alreadyLinked: !known.insert(GalleryFileIdentity(root)))
+            let children = try directories.map { child in
+                try Task.checkCancellation()
+                return GalleryFolderChoice(name: child.lastPathComponent,
+                    alreadyLinked: !known.insert(GalleryFileIdentity(child)))
+            }
+            return GalleryFolderImport(bookmarkData: bookmark, root: picked, children: children)
         }
-        if !added.isEmpty { try save(all) }
+    }
+
+    /// Count only for visible rows so large or remote children do not delay the sheet.
+    func subfolderCount(in plan: GalleryFolderImport, child: String) throws -> Int {
+        try Task.checkCancellation()
+        let access = try GalleryFolderAccess(bookmark: plan.bookmarkData, relativeSubpath: child)
+        defer { withExtendedLifetime(access) {} }
+        return try Self.visibleChildren(of: access.root).count
+    }
+
+    /// Recheck each selection and its identity under the original grant. Save
+    /// once so a vanished child cannot leave a partially imported batch.
+    func addFolders(_ plan: GalleryFolderImport, selected: Set<String>, includeRoot: Bool) throws -> [GalleryFilesystemAlbum] {
+        guard selected.isSubset(of: Set(plan.children.map(\.name))) else { throw GalleryFilesystemError.accessDenied }
+        let access = try GalleryFolderAccess(bookmark: plan.bookmarkData, relativeSubpath: nil)
+        defer { withExtendedLifetime(access) {} }
+        let bookmark = access.stale ? try Self.makeBookmark(for: access.parent) : plan.bookmarkData
+        var choices: [String?] = includeRoot ? [nil] : []
+        choices += plan.children.filter { selected.contains($0.name) }.map { $0.name }
+        return try addLinks(choices.map { name in
+            let url = try name.map { try GalleryFolderAccess.child($0, of: access.root) } ?? access.root
+            return FolderLink(url: url, bookmark: bookmark, subpath: name)
+        })
+    }
+
+    nonisolated private struct FolderLink {
+        let album: GalleryFilesystemAlbum
+        let identity: GalleryFileIdentity
+
+        init(url: URL, bookmark: Data, subpath: String?) {
+            identity = GalleryFileIdentity(url)
+            album = GalleryFilesystemAlbum(id: UUID(), name: url.lastPathComponent, bookmarkData: bookmark,
+                relativeSubpath: subpath, isBuiltInPreCooked: false, isAvailable: true,
+                lastKnownPathHint: url.path, dateAdded: Date())
+        }
+    }
+
+    func addFolders(_ urls: [URL]) throws -> [GalleryFilesystemAlbum] {
+        try addLinks(urls.map { selection in
+            try withSelectedRoot(selection) { url in
+                FolderLink(url: url, bookmark: try Self.makeBookmark(for: url), subpath: nil)
+            }
+        })
+    }
+
+    private func addLinks(_ links: [FolderLink]) throws -> [GalleryFilesystemAlbum] {
+        let all = try albums()
+        var known = LinkedFolders(linkedIdentities(all))
+        let added = links.filter { known.insert($0.identity) }.map(\.album)
+        if !added.isEmpty { try save(all + added) }
         return added
     }
 
@@ -119,6 +171,7 @@ actor GalleryFilesystemAlbumService {
             }) else { throw GalleryFilesystemError.alreadyLinked }
             let data = try Self.makeBookmark(for: url)
             all[index].bookmarkData = data
+            all[index].relativeSubpath = nil
             all[index].lastKnownPathHint = url.path
             all[index].isAvailable = true
             all[index].name = url.lastPathComponent
@@ -135,20 +188,9 @@ actor GalleryFilesystemAlbumService {
               !cleanName.contains("/"), !cleanName.contains("\\"),
               !cleanName.hasPrefix(".") else { throw GalleryFilesystemError.unsupportedFile }
         let targetAlbum = try album(id)
-        let root = try resolveRoot(targetAlbum).standardizedFileURL
-        let access = root.startAccessingSecurityScopedResource()
-        let scoped = targetAlbum.bookmarkData != nil
-        #if os(macOS)
-        let scopeValid = access || !scoped || FileManager.default.fileExists(atPath: root.path)
-        #else
-        let scopeValid = access || !scoped
-        #endif
-        guard scopeValid else { throw GalleryFilesystemError.accessDenied }
-        defer { if access { root.stopAccessingSecurityScopedResource() } }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw GalleryFilesystemError.unavailableAlbum
-        }
+        let access = try resolveRoot(targetAlbum)
+        defer { withExtendedLifetime(access) {} }
+        let root = access.root.standardizedFileURL
         let child = root.appendingPathComponent(cleanName, isDirectory: true).standardizedFileURL
         guard child.deletingLastPathComponent() == root else { throw GalleryFilesystemError.accessDenied }
         try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
@@ -170,16 +212,9 @@ actor GalleryFilesystemAlbumService {
 
     func records(in id: UUID) async throws -> [GalleryFilesystemMediaRecord] {
         let album = try album(id)
-        let root = try resolveRoot(album)
-        let scoped = album.bookmarkData != nil
-        let access = root.startAccessingSecurityScopedResource()
-        #if os(macOS)
-        let scopeValid = access || !scoped || FileManager.default.fileExists(atPath: root.path)
-        #else
-        let scopeValid = access || !scoped
-        #endif
-        guard scopeValid else { throw GalleryFilesystemError.accessDenied }
-        defer { if access { root.stopAccessingSecurityScopedResource() } }
+        let access = try resolveRoot(album)
+        defer { withExtendedLifetime(access) {} }
+        let root = access.root
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isHiddenKey, .isSymbolicLinkKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey, .fileResourceIdentifierKey]
         invalidateIndex(for: id)
         let generation = indexGenerations[id, default: 0]
@@ -208,7 +243,8 @@ actor GalleryFilesystemAlbumService {
         result.sort { $0.creationDate > $1.creationDate }
         let currentAlbum = try? self.album(id)
         guard indexGenerations[id, default: 0] == generation,
-              currentAlbum?.bookmarkData == album.bookmarkData else { throw CancellationError() }
+              currentAlbum?.bookmarkData == album.bookmarkData,
+              currentAlbum?.relativeSubpath == album.relativeSubpath else { throw CancellationError() }
         recordIndex[id] = result
         loadedRecordIndexes.insert(id)
         if result != cached { try? persistIndex(result, for: id) }
@@ -275,13 +311,15 @@ actor GalleryFilesystemAlbumService {
         loadedRecordIndexes.insert(id)
         guard let data = try? Data(contentsOf: indexURL(for: id)),
               let records = try? JSONDecoder().decode([GalleryFilesystemMediaRecord].self, from: data) else { return [] }
+        guard let album = try? self.album(id) else { return [] }
+        // albums() refreshed this hint under scope. Actual reads always use a lease.
+        let root = album.lastKnownPathHint.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? (album.isBuiltInPreCooked ? try? preCookedURL(create: true) : nil)
         var rebound = records
-        if let album = try? self.album(id) {
-            let root = try? resolveRoot(album)
-            for position in rebound.indices {
-                rebound[position].albumBookmarkData = album.bookmarkData
-                if let root { rebound[position].fileURL = root.appendingPathComponent(rebound[position].relativePath) }
-            }
+        for position in rebound.indices {
+            rebound[position].albumBookmarkData = album.bookmarkData
+            rebound[position].albumRelativeSubpath = album.relativeSubpath
+            if let root { rebound[position].fileURL = root.appendingPathComponent(rebound[position].relativePath) }
         }
         recordIndex[id] = rebound
         return rebound
@@ -328,7 +366,7 @@ actor GalleryFilesystemAlbumService {
             let values = try? url.resourceValues(forKeys: keys)
             let hidden = url.lastPathComponent.hasPrefix(".") || values?.isHidden == true
             if type == .typeDirectory {
-                if hidden || values?.isPackage == true || Self.packageExtensions.contains(url.pathExtension.lowercased()) {
+                if hidden || values?.isPackage == true || GalleryFolderAccess.packageExtensions.contains(url.pathExtension.lowercased()) {
                     enumerator.skipDescendants()
                 }
                 continue
@@ -343,6 +381,7 @@ actor GalleryFilesystemAlbumService {
                 var reused = old
                 reused.fileURL = url
                 reused.albumBookmarkData = album.bookmarkData
+                reused.albumRelativeSubpath = album.relativeSubpath
                 result.append(reused)
                 continue
             }
@@ -354,7 +393,8 @@ actor GalleryFilesystemAlbumService {
             }
             result.append(GalleryFilesystemMediaRecord(id: "filesystem:\(id.uuidString):\(relative)", albumID: id,
                 fileURL: url, filename: url.lastPathComponent, mediaKind: kind, creationDate: created, modificationDate: modified,
-                fileSize: size, pixelWidth: width, pixelHeight: height, duration: duration, albumBookmarkData: album.bookmarkData, relativePath: relative, fileIdentity: identity))
+                fileSize: size, pixelWidth: width, pixelHeight: height, duration: duration, albumBookmarkData: album.bookmarkData,
+                albumRelativeSubpath: album.relativeSubpath, relativePath: relative, fileIdentity: identity))
         }
         return result
     }
@@ -377,17 +417,10 @@ actor GalleryFilesystemAlbumService {
     func retireAfterTransfer(_ record: GalleryFilesystemMediaRecord,
                              expectedResourceID: Data? = nil) throws {
         let album = try album(record.albumID)
-        guard album.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
-        let root = try resolveRoot(album)
-        let scoped = album.bookmarkData != nil
-        let access = root.startAccessingSecurityScopedResource()
-        #if os(macOS)
-        let scopeValid = access || !scoped || FileManager.default.fileExists(atPath: root.path)
-        #else
-        let scopeValid = access || !scoped
-        #endif
-        guard scopeValid else { throw GalleryFilesystemError.accessDenied }
-        defer { if access { root.stopAccessingSecurityScopedResource() } }
+        guard album.matches(record) else { throw GalleryFilesystemError.unavailableAlbum }
+        let access = try resolveRoot(album)
+        defer { withExtendedLifetime(access) {} }
+        let root = access.root
         let target = root.appendingPathComponent(record.relativePath).standardizedFileURL
         guard target.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") else {
             throw GalleryFilesystemError.accessDenied
@@ -399,7 +432,7 @@ actor GalleryFilesystemAlbumService {
 
     func copy(_ record: GalleryFilesystemMediaRecord, to id: UUID, move: Bool) throws -> URL {
         let sourceAlbum = try album(record.albumID)
-        guard sourceAlbum.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
+        guard sourceAlbum.matches(record) else { throw GalleryFilesystemError.unavailableAlbum }
         _ = try album(id)
         let sourceLease = try record.lease()
         defer { withExtendedLifetime(sourceLease) {} }
@@ -413,16 +446,9 @@ actor GalleryFilesystemAlbumService {
     func write(_ source: URL, filename: String, to id: UUID, sourceLeaseHeld: Bool = false) throws -> URL {
         guard Self.kind(for: URL(fileURLWithPath: filename).pathExtension) != nil else { throw GalleryFilesystemError.unsupportedFile }
         let destination = try album(id)
-        let root = try resolveRoot(destination)
-        let scoped = destination.bookmarkData != nil
-        let destAccess = root.startAccessingSecurityScopedResource()
-        #if os(macOS)
-        let scopeValid = destAccess || !scoped || FileManager.default.fileExists(atPath: root.path)
-        #else
-        let scopeValid = destAccess || !scoped
-        #endif
-        guard scopeValid else { throw GalleryFilesystemError.accessDenied }
-        defer { if destAccess { root.stopAccessingSecurityScopedResource() } }
+        let access = try resolveRoot(destination)
+        defer { withExtendedLifetime(access) {} }
+        let root = access.root
         let sourceAccess = sourceLeaseHeld ? false : source.startAccessingSecurityScopedResource()
         #if os(macOS)
         let sourceScopeValid = sourceAccess || FileManager.default.fileExists(atPath: source.path)
@@ -463,13 +489,11 @@ actor GalleryFilesystemAlbumService {
         return value
     }
 
-    func resolveRoot(_ album: GalleryFilesystemAlbum) throws -> URL {
-        if album.isBuiltInPreCooked { return try preCookedURL(create: true) }
+    func resolveRoot(_ album: GalleryFilesystemAlbum) throws -> GalleryFolderAccess {
+        if album.isBuiltInPreCooked { return GalleryFolderAccess(builtIn: try preCookedURL(create: true)) }
         guard let data = album.bookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
         do {
-            var stale = false
-            let url = try URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            return url
+            return try GalleryFolderAccess(bookmark: data, relativeSubpath: album.relativeSubpath)
         } catch { throw GalleryFilesystemError.unavailableAlbum }
     }
 
@@ -543,6 +567,5 @@ actor GalleryFilesystemAlbumService {
         }
     }
 
-    private static let packageExtensions: Set<String> = ["app", "bundle", "framework", "photoslibrary", "playground", "xcassets"]
 }
 #endif

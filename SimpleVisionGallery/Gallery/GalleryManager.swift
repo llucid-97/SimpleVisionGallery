@@ -676,8 +676,12 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         return items
     }
 
-    func addFilesystemFolders(_ urls: [URL]) async throws {
-        _ = try await GalleryFilesystemAlbumService.shared.addFolders(urls)
+    func inspectFilesystemFolder(_ url: URL) async throws -> GalleryFolderImport {
+        try await GalleryFilesystemAlbumService.shared.inspectFolder(url)
+    }
+
+    func addFilesystemFolders(_ plan: GalleryFolderImport, selected: Set<String>, includeRoot: Bool) async throws {
+        _ = try await GalleryFilesystemAlbumService.shared.addFolders(plan, selected: selected, includeRoot: includeRoot)
         await loadAlbums(refreshSelectedAlbumAssets: false)
     }
 
@@ -707,7 +711,8 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
             let records = try await GalleryFilesystemAlbumService.shared.records(in: filesystemAlbum.id)
             try Task.checkCancellation()
             guard albums.contains(where: { $0.filesystemAlbum?.id == filesystemAlbum.id &&
-                $0.filesystemAlbum?.bookmarkData == filesystemAlbum.bookmarkData }) else { return }
+                $0.filesystemAlbum?.bookmarkData == filesystemAlbum.bookmarkData &&
+                $0.filesystemAlbum?.relativeSubpath == filesystemAlbum.relativeSubpath }) else { return }
             let previous = folderSnapshots[filesystemAlbum.id] ?? []
             let changed = previous.count != records.count || !zip(previous, records).allSatisfy {
                 $0.id == $1.id && $0.modificationDate == $1.modificationDate && $0.fileSize == $1.fileSize

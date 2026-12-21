@@ -58,6 +58,8 @@ struct GalleryView: View {
     @StateObject private var sharing = GalleryShareController()
     @ObservedObject private var deleteQueue = GalleryDeleteQueue.shared
     @State private var isChoosingFilesystemFolder = false
+    @State private var pickAnotherFolder = false
+    @State private var filesystemFolderImport: GalleryFolderImport?
     @State private var isImportingSharpScene = false
     @State private var isRelinkingFilesystemFolder = false
     @State private var filesystemAlbumToRelink: GalleryAlbum?
@@ -118,8 +120,25 @@ struct GalleryView: View {
         } message: {
             Text("This removes the gallery link from SimpleVisionGallery. Files in the folder will stay on disk.")
         }
-        .fileImporter(isPresented: $isChoosingFilesystemFolder, allowedContentTypes: [.folder], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $isChoosingFilesystemFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             handleFilesystemFolderImport(result)
+        }
+        .sheet(item: $filesystemFolderImport, onDismiss: {
+            if pickAnotherFolder {
+                pickAnotherFolder = false
+                isChoosingFilesystemFolder = true
+            }
+        }) { plan in
+            GalleryFolderImportSheet(plan: plan, onCancel: { filesystemFolderImport = nil }, onPickAnother: {
+                pickAnotherFolder = true
+                filesystemFolderImport = nil
+            }, onImport: { selected, includeRoot in
+                filesystemFolderImport = nil
+                Task {
+                    do { try await manager.addFilesystemFolders(plan, selected: selected, includeRoot: includeRoot) }
+                    catch { filesystemError = error.localizedDescription }
+                }
+            })
         }
         .fileImporter(isPresented: $isImportingSharpScene, allowedContentTypes: [.sharpScene], allowsMultipleSelection: false) { result in
             handleSharpSceneImport(result)
@@ -318,9 +337,94 @@ struct GalleryView: View {
     private func handleFilesystemFolderImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard !urls.isEmpty else { return }
-            Task { do { try await manager.addFilesystemFolders(urls) } catch { filesystemError = error.localizedDescription } }
+            guard let url = urls.first else { return }
+            Task {
+                do {
+                    let plan = try await manager.inspectFilesystemFolder(url)
+                    if plan.children.isEmpty {
+                        guard !plan.root.alreadyLinked else { throw GalleryFilesystemError.alreadyLinked }
+                        try await manager.addFilesystemFolders(plan, selected: [], includeRoot: true)
+                    } else {
+                        filesystemFolderImport = plan
+                    }
+                } catch { filesystemError = error.localizedDescription }
+            }
         case .failure(let error): filesystemError = error.localizedDescription
+        }
+    }
+
+    private struct GalleryFolderImportSheet: View {
+        let plan: GalleryFolderImport
+        let onCancel: () -> Void
+        let onPickAnother: () -> Void
+        let onImport: (Set<String>, Bool) -> Void
+        @State private var selected: Set<String>
+        @State private var counts: [String: Int] = [:]
+        @State private var includeRoot = false
+
+        init(plan: GalleryFolderImport, onCancel: @escaping () -> Void,
+             onPickAnother: @escaping () -> Void, onImport: @escaping (Set<String>, Bool) -> Void) {
+            self.plan = plan
+            self.onCancel = onCancel
+            self.onPickAnother = onPickAnother
+            self.onImport = onImport
+            _selected = State(initialValue: Set(plan.children.filter { !$0.alreadyLinked }.map(\.name)))
+        }
+
+        private var importCount: Int { selected.count + (includeRoot && !plan.root.alreadyLinked ? 1 : 0) }
+
+        var body: some View {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 16) {
+                    Toggle(isOn: $includeRoot) {
+                        Label("Include \(plan.root.name)", systemImage: "folder")
+                    }
+                    .disabled(plan.root.alreadyLinked)
+                    if plan.root.alreadyLinked {
+                        Text("Already linked").font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("Subfolders").font(.headline)
+                        Spacer()
+                        Button("Select All") { selected = Set(plan.children.filter { !$0.alreadyLinked }.map(\.name)) }
+                        Button("Deselect All") { selected.removeAll() }
+                    }
+                    List(plan.children, id: \.name) { folder in
+                        Toggle(isOn: Binding(get: { selected.contains(folder.name) }, set: { value in
+                            if value { selected.insert(folder.name) } else { selected.remove(folder.name) }
+                        })) {
+                            HStack(spacing: 10) {
+                                Label(folder.name, systemImage: "folder")
+                                Spacer(minLength: 4)
+                                if folder.alreadyLinked {
+                                    Text("Already linked").font(.caption).foregroundStyle(.secondary)
+                                } else if let count = counts[folder.name] {
+                                    Text(count == 1 ? "1 folder" : "\(count) folders").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(folder.alreadyLinked)
+                        .task(id: folder.name) {
+                            guard !folder.alreadyLinked, counts[folder.name] == nil else { return }
+                            counts[folder.name] = try? await GalleryFilesystemAlbumService.shared
+                                .subfolderCount(in: plan, child: folder.name)
+                        }
+                    }
+                    .listStyle(.plain)
+                    Button("Pick Another Folder…", systemImage: "folder.badge.plus", action: onPickAnother)
+                        .buttonStyle(.bordered)
+                }
+                .padding()
+                .navigationTitle("Add Folders")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Import Selected (\(importCount))") { onImport(selected, includeRoot) }
+                            .disabled(importCount == 0)
+                    }
+                }
+            }
+            .frame(minWidth: 520, minHeight: 500)
         }
     }
 
