@@ -31,6 +31,8 @@ import Foundation
         let duplicates = try await store.addFolders([source, target])
         precondition(duplicates.isEmpty && bulk.allSatisfy { $0.bookmarkData != nil })
 
+        try await checkBatchImport(in: root)
+
         // Parent and child links remain separate albums, while aliases of the
         // same root are rejected and media visible through both roots is shown
         // once in Photos. Changes through either album clear every overlapping
@@ -299,5 +301,101 @@ import Foundation
         let remaining = try await reopened.albums()
         precondition(!remaining.contains { $0.id == b.id } && files.fileExists(atPath: first.path))
         print("PASS: bulk bookmarks, mixed ordering, persistent indexes, thumbnails, transfers, restore and purge")
+    }
+
+    private static func checkBatchImport(in root: URL) async throws {
+        let files = FileManager.default
+        // A parent bookmark can back several separately linked child albums.
+        // Importing a child through the parent deduplicates a direct bookmark
+        // to the same location, while each remaining sibling keeps its link.
+        let batchRoot = root.appendingPathComponent("Batch Test Store", isDirectory: true)
+        try files.createDirectory(at: batchRoot, withIntermediateDirectories: true)
+        let batchStore = GalleryFilesystemAlbumService(root: batchRoot)
+        let batchParent = root.appendingPathComponent("Batch Parent", isDirectory: true)
+        let batchOne = batchParent.appendingPathComponent("One", isDirectory: true)
+        let batchTwo = batchParent.appendingPathComponent("Two", isDirectory: true)
+        let batchThree = batchParent.appendingPathComponent("Three", isDirectory: true)
+        let batchHidden = batchParent.appendingPathComponent(".Hidden", isDirectory: true)
+        try files.createDirectory(at: batchOne, withIntermediateDirectories: true)
+        try files.createDirectory(at: batchTwo, withIntermediateDirectories: true)
+        try files.createDirectory(at: batchThree, withIntermediateDirectories: true)
+        try files.createDirectory(at: batchHidden, withIntermediateDirectories: true)
+        try Data("one photo".utf8).write(to: batchOne.appendingPathComponent("one.jpg"))
+        try Data("two movie".utf8).write(to: batchTwo.appendingPathComponent("two.mov"))
+        try Data("root photo".utf8).write(to: batchParent.appendingPathComponent("root.png"))
+        let batchOneAlbum = try await batchStore.addFolders([batchOne]).first!
+        try files.createDirectory(at: batchParent.appendingPathComponent("Skip.app"), withIntermediateDirectories: false)
+        try files.createSymbolicLink(at: batchParent.appendingPathComponent("Alias"), withDestinationURL: batchOne)
+        let leaf = try await batchStore.inspectFolder(batchTwo)
+        precondition(leaf.children.isEmpty && !leaf.root.alreadyLinked)
+        let batchPlan = try await batchStore.inspectFolder(batchParent)
+        precondition(Set(batchPlan.children.map(\.name)) == ["One", "Two", "Three"],
+                     "The batch picker should omit hidden immediate folders")
+        precondition(batchPlan.children.first { $0.name == "One" }?.alreadyLinked == true,
+                     "The batch list should mark a folder already linked by a direct bookmark")
+        let batchAdded = try await batchStore.addFolders(batchPlan, selected: Set(["One", "Two", "Three"]), includeRoot: true)
+        precondition(batchAdded.count == 3, "Batch import should skip an already-linked direct child")
+        let batchTwoAlbum = batchAdded.first { $0.name == "Two" }!
+        let batchThreeAlbum = batchAdded.first { $0.name == "Three" }!
+        let batchRootAlbum = batchAdded.first { $0.name == batchParent.lastPathComponent }!
+        precondition(batchTwoAlbum.bookmarkData == batchRootAlbum.bookmarkData &&
+                     batchThreeAlbum.bookmarkData == batchRootAlbum.bookmarkData,
+                     "Sibling albums should share the selected parent bookmark")
+        let batchRestart = GalleryFilesystemAlbumService(root: batchRoot)
+        let persistedBatch = try await batchRestart.albums()
+        precondition(persistedBatch.first { $0.id == batchOneAlbum.id }?.relativeSubpath == nil &&
+                     persistedBatch.first { $0.id == batchTwoAlbum.id }?.relativeSubpath == "Two" &&
+                     persistedBatch.first { $0.id == batchThreeAlbum.id }?.relativeSubpath == "Three",
+                     "Child subpaths should persist across service reload")
+        let repeatedPlan = try await batchRestart.inspectFolder(batchParent)
+        precondition(repeatedPlan.root.alreadyLinked && repeatedPlan.children.allSatisfy(\.alreadyLinked))
+        let repeated = try await batchRestart.addFolders(batchPlan, selected: ["Two"], includeRoot: true)
+        let directDuplicate = try await batchRestart.addFolders([batchTwo])
+        precondition(repeated.isEmpty && directDuplicate.isEmpty)
+        let nested = try await batchRestart.createSubfolder(named: "Nested", in: batchTwoAlbum.id)
+        let count = try await batchRestart.subfolderCount(in: repeatedPlan, child: "Two")
+        precondition(count == 1 && nested.deletingLastPathComponent().standardizedFileURL == batchTwo.standardizedFileURL)
+        let childRecord = try await batchRestart.records(in: batchTwoAlbum.id).first!
+        precondition(childRecord.albumBookmarkData == batchRootAlbum.bookmarkData &&
+                     childRecord.albumRelativeSubpath == "Two")
+        let childLease = try childRecord.lease()
+        precondition(childLease.url.standardizedFileURL == batchTwo.appendingPathComponent("two.mov").standardizedFileURL)
+        let cachedStore = GalleryFilesystemAlbumService(root: batchRoot)
+        let cached = await cachedStore.cachedRecords(in: batchTwoAlbum.id)
+        let cachedLease = try cached.first!.lease()
+        precondition(cachedLease.url == childLease.url)
+        let copiedBatchMedia = try await batchRestart.copy(childRecord, to: batchThreeAlbum.id, move: false)
+        precondition(files.fileExists(atPath: copiedBatchMedia.path))
+        let movedBatchMedia = try await batchRestart.copy(childRecord, to: batchThreeAlbum.id, move: true)
+        precondition(files.fileExists(atPath: movedBatchMedia.path) && !files.fileExists(atPath: childRecord.fileURL.path))
+        let batchBinCandidate = try await batchRestart.records(in: batchThreeAlbum.id).first { $0.filename == "two.mov" }!
+        let batchDeleted = try await batchRestart.moveToRecycleBin(batchBinCandidate)
+        precondition(!files.fileExists(atPath: batchBinCandidate.fileURL.path))
+        try await batchRestart.restore(batchDeleted)
+        precondition(files.fileExists(atPath: batchBinCandidate.fileURL.path))
+        try await batchRestart.removeAlbum(batchTwoAlbum.id)
+        let siblingsAfterUnlink = try await batchRestart.albums()
+        precondition(siblingsAfterUnlink.contains { $0.id == batchThreeAlbum.id && $0.isAvailable },
+                     "Unlinking one child must preserve its sibling")
+        precondition(files.fileExists(atPath: nested.path))
+        try files.removeItem(at: batchThree)
+        try files.createSymbolicLink(at: batchThree, withDestinationURL: batchOne)
+        let swapped = try await batchRestart.albums().first { $0.id == batchThreeAlbum.id }!
+        precondition(!swapped.isAvailable && (try? batchBinCandidate.lease()) == nil)
+        try files.removeItem(at: batchThree)
+        let missingChild = try await batchRestart.albums().first { $0.id == batchThreeAlbum.id }!
+        precondition(!missingChild.isAvailable, "A removed child folder should become unavailable")
+        let batchReplacement = root.appendingPathComponent("Batch Replacement", isDirectory: true)
+        try files.createDirectory(at: batchReplacement, withIntermediateDirectories: true)
+        try await batchRestart.relink(batchThreeAlbum.id, to: batchReplacement)
+        let relinkedBatch = try await batchRestart.albums().first { $0.id == batchThreeAlbum.id }!
+        precondition(relinkedBatch.isAvailable && relinkedBatch.relativeSubpath == nil &&
+                     relinkedBatch.bookmarkData != batchRootAlbum.bookmarkData,
+                     "Relinking a child should replace its parent bookmark and clear its subpath")
+
+        let childOnlyStore = GalleryFilesystemAlbumService(root: root.appendingPathComponent("ChildOnly"))
+        let childOnlyPlan = try await childOnlyStore.inspectFolder(batchParent)
+        let childrenOnly = try await childOnlyStore.addFolders(childOnlyPlan, selected: ["One", "Two"], includeRoot: false)
+        precondition(Set(childrenOnly.compactMap(\.relativeSubpath)) == ["One", "Two"] && childrenOnly.count == 2)
     }
 }

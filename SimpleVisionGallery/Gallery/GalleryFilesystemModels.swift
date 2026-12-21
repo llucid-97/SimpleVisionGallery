@@ -11,6 +11,12 @@ nonisolated struct GalleryFilesystemAlbum: Identifiable, Codable, Hashable, Send
     var id: UUID
     var name: String
     var bookmarkData: Data?
+    /// One immediate child of the bookmarked folder, or nil for direct links.
+    var relativeSubpath: String?
+
+    func matches(_ record: GalleryFilesystemMediaRecord) -> Bool {
+        id == record.albumID && bookmarkData == record.albumBookmarkData && relativeSubpath == record.albumRelativeSubpath
+    }
     var isBuiltInPreCooked: Bool
     var isAvailable: Bool
     var lastKnownPathHint: String?
@@ -57,6 +63,7 @@ nonisolated struct GalleryFilesystemMediaRecord: Identifiable, Codable, Equatabl
     var pixelHeight: Int?
     var duration: TimeInterval?
     var albumBookmarkData: Data?
+    var albumRelativeSubpath: String?
     var relativePath: String
     var fileIdentity: GalleryFileIdentity?
 
@@ -65,38 +72,99 @@ nonisolated struct GalleryFilesystemMediaRecord: Identifiable, Codable, Equatabl
     }
 }
 
-/// Holds the folder's security scope for as long as a viewer/player needs it.
-nonisolated final class GalleryFilesystemLease: Sendable {
-    let url: URL
-    private let scopedURL: URL?
+nonisolated struct GalleryFolderChoice: Sendable {
+    let name: String
+    let alreadyLinked: Bool
+}
 
-    fileprivate init(record: GalleryFilesystemMediaRecord) throws {
-        if let bookmark = record.albumBookmarkData {
-            var stale = false
-            let root = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            let started = root.startAccessingSecurityScopedResource()
-            #if os(macOS)
-            let allowed = started || FileManager.default.fileExists(atPath: root.path)
-            #else
-            let allowed = started
+nonisolated struct GalleryFolderImport: Identifiable, Sendable {
+    let id = UUID()
+    let bookmarkData: Data
+    let root: GalleryFolderChoice
+    let children: [GalleryFolderChoice]
+}
+
+/// Only the picked parent owns a security scope. Keep it alive for the whole
+/// operation, including asynchronous scans and playback.
+nonisolated final class GalleryFolderAccess: Sendable {
+    let parent: URL
+    let root: URL
+    let stale: Bool
+    private let started: Bool
+
+    init(builtIn: URL) {
+        parent = builtIn
+        root = builtIn
+        stale = false
+        started = false
+    }
+
+    init(bookmark: Data, relativeSubpath: String?) throws {
+        var stale = false
+        let parent = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        let started = parent.startAccessingSecurityScopedResource()
+        do {
+            #if !os(macOS)
+            guard started else { throw GalleryFilesystemError.accessDenied }
             #endif
-            guard allowed else {
-                throw GalleryFilesystemError.accessDenied
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &directory), directory.boolValue else {
+                throw GalleryFilesystemError.unavailableAlbum
             }
-            let file = root.appendingPathComponent(record.relativePath)
-            guard file.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") else {
-                if started { root.stopAccessingSecurityScopedResource() }
-                throw GalleryFilesystemError.accessDenied
-            }
-            scopedURL = started ? root : nil
-            url = file
-        } else {
-            scopedURL = nil
-            url = record.fileURL
+            self.parent = parent
+            self.root = try relativeSubpath.map { try Self.child($0, of: parent) } ?? parent
+            self.stale = stale
+            self.started = started
+        } catch {
+            if started { parent.stopAccessingSecurityScopedResource() }
+            throw error
         }
     }
 
-    deinit { scopedURL?.stopAccessingSecurityScopedResource() }
+    static let packageExtensions: Set<String> = ["app", "bundle", "framework", "photoslibrary", "playground", "xcassets"]
+    static let folderKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey, .isPackageKey, .isAliasFileKey]
+
+    static func isVisibleFolder(_ url: URL) throws -> Bool {
+        let values = try url.resourceValues(forKeys: folderKeys)
+        return values.isDirectory == true && values.isSymbolicLink == false && values.isAliasFile != true &&
+            values.isHidden != true && !url.lastPathComponent.hasPrefix(".") &&
+            values.isPackage != true && !packageExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func child(_ name: String, of parent: URL) throws -> URL {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains("\0") else {
+            throw GalleryFilesystemError.accessDenied
+        }
+        let child = parent.appendingPathComponent(name, isDirectory: true)
+        guard try isVisibleFolder(child),
+              child.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path ==
+              parent.resolvingSymlinksInPath().standardizedFileURL.path else {
+            throw GalleryFilesystemError.unavailableAlbum
+        }
+        return child
+    }
+
+    deinit { if started { parent.stopAccessingSecurityScopedResource() } }
+}
+
+nonisolated final class GalleryFilesystemLease: Sendable {
+    let url: URL
+    private let access: GalleryFolderAccess?
+
+    fileprivate init(record: GalleryFilesystemMediaRecord) throws {
+        if let bookmark = record.albumBookmarkData {
+            let access = try GalleryFolderAccess(bookmark: bookmark, relativeSubpath: record.albumRelativeSubpath)
+            let file = access.root.appendingPathComponent(record.relativePath)
+            guard file.resolvingSymlinksInPath().path.hasPrefix(access.root.resolvingSymlinksInPath().path + "/") else {
+                throw GalleryFilesystemError.accessDenied
+            }
+            self.access = access
+            url = file
+        } else {
+            access = nil
+            url = record.fileURL
+        }
+    }
 }
 
 nonisolated enum GalleryFilesystemError: LocalizedError {

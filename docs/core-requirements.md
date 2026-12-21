@@ -45,7 +45,7 @@ A failed item returns with an error; successful items stay moved. Keep queue ord
 
 ## Folders and Photos deletion
 
-Albums shows linked folders, Pre-Cooked Scenes and Photos albums together. Use `folder.fill` and `photo.on.rectangle.angled` on album cards, Move and Copy destinations, and bin items. Add Folders accepts multiple directories in one picker, skips duplicates and saves each bookmark. Keep Import .sharpscene, Create Subfolder, Relink and Unlink available without Photos access. Mark unavailable folders and keep every file when unlinking.
+Albums shows linked folders, Pre-Cooked Scenes and Photos albums together. Use `folder.fill` and `photo.on.rectangle.angled` on album cards, Move and Copy destinations, and bin items. Add Folders picks one folder. Link it immediately if it has no visible subfolders. Otherwise offer its immediate visible subfolders and an optional parent in one batch. Skip duplicates, hidden folders, packages and symlinks. Each child keeps the picked parent’s bookmark and its own relative name. Keep Import .sharpscene, Create Subfolder, Relink and Unlink available without Photos access. Mark unavailable folders and keep every file when unlinking.
 
 Keep parent and child folders as separate albums. Skip duplicate links by canonical path or file resource identifier, including aliases of a selected root. Photos shows each underlying file once, preferring the shortest relative path and breaking ties by stable record ID. Move and deletion remove the old entry from all overlapping albums in memory and on disk. Keep separate hard links that still exist.
 
@@ -103,7 +103,7 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 
 | Start or event | Required result |
 | --- | --- |
-| Link folder → reopen → lose access → relink → remove album | Keep the album ID and date added. Skip hidden files, packages and symlinks. Unlinking leaves files intact. Run `python3 tests/check_filesystem_albums.py`. |
+| Pick parent → link selected children → reopen → lose access → relink → remove album | Keep the album ID and date added. Skip hidden files, packages and symlinks. Unlinking leaves files intact. Run `python3 tests/check_filesystem_albums.py`. |
 | Link parent, child and alias → browse Photos → move or recycle → reopen | Keep two albums and one Photos item per file. Check all cached paths before rescanning with `python3 tests/check_filesystem_albums.py`. |
 | Copy or move a file → collision or failed write | Keep both names on collision. Keep the source on failure. Only retire an unchanged source after the destination commits. The host check covers folder operations and destination policy. Verify real Photos writes separately. |
 | Import or open a .sharpscene → browse → move | Save the import in Pre-Cooked Scenes. Render embedded thumbnails and play local `.portal2d`/`.hemisphere180` archives in under 0.3 seconds from open to visible pixels via `SharpSceneArchive` without Core ML or the Experimental SHARP toggle. Only offer filesystem destinations for the scene. Check Files and AirDrop on a headset. |

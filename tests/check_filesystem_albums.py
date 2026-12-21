@@ -20,13 +20,20 @@ cinema = (gallery.parent / "Design/GalleryCinemaDesign.swift").read_text()
 viewer = (gallery / "GalleryViewerView.swift").read_text()
 store = (gallery / "GalleryViewerStore.swift").read_text()
 assert "case folders" not in manager and ".folders" not in grid + cinema
-assert "allowedContentTypes: [.folder], allowsMultipleSelection: true" in grid
+assert "allowedContentTypes: [.folder], allowsMultipleSelection: false" in grid
+assert "GalleryFolderImportSheet" in grid
 assert 'filesystemAlbum == nil ? "photo.on.rectangle.angled" : "folder.fill"' in manager
 assert "album.sourceSymbol" in cinema and "album.sourceSymbol" in grid.split("struct GalleryMoveSheet:")[1]
 assert viewer.count("album.sourceSymbol") >= 2  # recent and all destinations
 assert "GalleryUnifiedOrder.albumPrecedes" in manager and "GalleryUnifiedOrder.albumPrecedes" in store
 assert "GalleryUnifiedOrder.uniqueFiles(snapshots)" in manager.split("else if selectedAlbum.virtualScope == .photos {")[-1]
 assert ".fileResourceIdentifierKey" in (gallery / "GalleryFilesystemAlbumService.swift").read_text()
+filesystem_service = (gallery / "GalleryFilesystemAlbumService.swift").read_text()
+filesystem_models = (gallery / "GalleryFilesystemModels.swift").read_text()
+assert "relativeSubpath" in filesystem_models
+assert "inspectFolder" in filesystem_service and "GalleryFolderImport" in filesystem_service
+assert "includeRoot" in filesystem_service and "selected:" in filesystem_service
+assert "resolvingSymlinksInPath" in filesystem_service
 assert "GalleryUnifiedOrder.sorted" in manager and "manager.selectedIndexes.contains" in grid
 assert "item.filesystemRecord != nil ? \"folder.fill\" : \"photo.on.rectangle.angled\"" in grid
 assert "trashItem(" not in (gallery / "GalleryFilesystemAlbumService.swift").read_text()
