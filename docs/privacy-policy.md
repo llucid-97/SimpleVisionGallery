@@ -19,7 +19,7 @@ PhotoKit can retrieve assets stored on the device or in iCloud Photos. If an ori
 
 ## Folders and sharing
 
-Gallery remembers the folders you link. Unlinking keeps your files. Files in the app’s Documents directory, including Pre-Cooked Scenes, are visible in Files. Back them up before deleting the app. Linked providers may sync changes. Deleting a file can be permanent if Trash is unavailable.
+Gallery remembers the folders you link. Unlinking keeps your files. Files in the app’s Documents directory, including Pre-Cooked Scenes, are visible in Files. Back them up before deleting the app. Linked providers may sync changes. Gallery stores a local index and caches thumbnails for linked folders. Deleted folder files, their previews and recovery details are visible in Files under RecycleBin until you restore or permanently delete them.
 
 When you move a photo or video to a folder, Gallery saves a copy before asking Photos to delete the original. Shared items sent to a folder wait in shared app storage until you choose a destination in Gallery.
 

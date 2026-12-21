@@ -45,7 +45,13 @@ A failed item returns with an error; successful items stay moved. Keep queue ord
 
 ## Folders and Photos deletion
 
-Folders sits beside Albums and Photos. Add Folder, Create Subfolder, Relink and Unlink work without Photos access. Show unavailable folders with a Relink action. Unlink keeps every file. Show Pre-Cooked Scenes in Files. Confirm file deletion and warn when Trash may be unavailable. Photos uses its own Recycle Bin and freezes reviewed IDs before permanent deletion.
+Albums shows linked folders, Pre-Cooked Scenes and Photos albums together. Use `folder.fill` and `photo.on.rectangle.angled` on album cards, Move and Copy destinations, and bin items. Add Folders accepts multiple directories in one picker, skips duplicates and saves each bookmark. Keep Import .sharpscene, Create Subfolder, Relink and Unlink available without Photos access. Mark unavailable folders and keep every file when unlinking.
+
+Keep parent and child folders as separate albums. Skip duplicate links by canonical path or file resource identifier, including aliases of a selected root. Photos shows each underlying file once, preferring the shortest relative path and breaking ties by stable record ID. Move and deletion remove the old entry from all overlapping albums in memory and on disk. Keep separate hard links that still exist.
+
+Photos combines images, videos and SHARP scenes from all available folders with Photos assets. Sort, filter, search, select and open one shared order. Scenes can move or copy only to folders. Open cached folder metadata before background reconciliation. Reuse unchanged entries by album ID, relative path, size and modification date. Keep thumbnail decoding off the main actor and bound memory and disk use.
+
+Folder deletion moves original bytes into a visible `Documents/RecycleBin/<UUID>/` entry with recovery metadata. Restore to the original subfolder without overwriting any file. If the folder is unavailable or unlinked, keep the entry and show the error. Restore Photos items by removing their bin membership. Permanent deletion and Empty Bin freeze the reviewed items from both stores. Empty Bin includes filtered-out entries. Cancel changes nothing.
 
 ## Recent Move albums work for both stores
 
@@ -98,6 +104,7 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | Start or event | Required result |
 | --- | --- |
 | Link folder → reopen → lose access → relink → remove album | Keep the album ID and date added. Skip hidden files, packages and symlinks. Unlinking leaves files intact. Run `python3 tests/check_filesystem_albums.py`. |
+| Link parent, child and alias → browse Photos → move or recycle → reopen | Keep two albums and one Photos item per file. Check all cached paths before rescanning with `python3 tests/check_filesystem_albums.py`. |
 | Copy or move a file → collision or failed write | Keep both names on collision. Keep the source on failure. Only retire an unchanged source after the destination commits. The host check covers folder operations and destination policy. Verify real Photos writes separately. |
 | Import or open a .sharpscene → browse → move | Save the import in Pre-Cooked Scenes. Render embedded thumbnails and play local `.portal2d`/`.hemisphere180` archives in under 0.3 seconds from open to visible pixels via `SharpSceneArchive` without Core ML or the Experimental SHARP toggle. Only offer filesystem destinations for the scene. Check Files and AirDrop on a headset. |
 | Folder photo or video → swipe → return to foreground | Keep folder access active during reads and playback. Refresh the index on return. Check Apple Spatial Scenes, SHARP and video playback with a linked folder on a headset. |
@@ -115,7 +122,10 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | SHARP generation or presentation → navigation, removal, unlink or access loss | Cancel stale work and dismiss stale scenes. Remove affected cached files on removal, unlink or access loss. |
 | Pending Move/Delete → success/failure, source playlist changes | Immediate successor stays prepared; exact item changes; failure restores only that item in every window. |
 | Photos ↔ folder or folder ↔ folder | Copy keeps the source. Move retires only an unchanged source after a successful write. Check both directions, collisions and cancellation. |
-| Photos bin → Delete Permanently or Empty Bin | Frozen IDs only. Cancel changes nothing. |
+| Bulk link → reopen → add, edit or remove files | Deduplicate bookmarks, reuse cached metadata and thumbnails, refresh changed entries and drop removed ones. |
+| Mixed Photos → sort, filter, search, select → viewer or Move | Preserve the same item IDs in both stores. Show source badges and limit scenes to folder destinations. |
+| Folder delete → relaunch → Restore | Keep original bytes and nested paths. Preserve both files on collision and retain unavailable entries. |
+| Mixed bin → Delete Permanently or Empty Bin | Frozen IDs only. Cancel changes nothing. Later additions survive. |
 | Photos access revoked/limited; external edit/removal | Revoke stale content and cache identity; show a recoverable state; no stale overwrite. |
 | Memory warning, budget rejection, generation failure → retry | Respect bounds; transient failures do not suppress valid preparation forever. |
 | Larger/smaller ahead/behind settings; window closes | Retentions and pending jobs follow demand; released capacity is usable again. |

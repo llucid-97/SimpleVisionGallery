@@ -1,6 +1,4 @@
 #if os(visionOS)
-import AVFoundation
-import ImageIO
 @preconcurrency import Photos
 import SwiftUI
 import UIKit
@@ -41,7 +39,7 @@ struct GalleryThumbnail: View {
         .onDisappear {
             cancelRequest()
         }
-        .onChange(of: item.cacheKey) {
+        .onChange(of: item.cacheKey + String(item.filesystemRecord?.fileSize ?? 0)) {
             image = nil
             cancelRequest()
             loadThumbnail()
@@ -67,54 +65,18 @@ struct GalleryThumbnail: View {
             return
         }
         if let record = item.filesystemRecord {
-            let key = item.cacheKey as NSString
-            if let cached = Self.fileThumbnails.object(forKey: key) {
-                image = cached
-                return
-            }
             thumbnailTask = Task {
                 defer { if requestGeneration == generation { thumbnailTask = nil } }
                 do {
                     try await GalleryThumbnailGate.shared.acquire()
                     defer { GalleryThumbnailGate.shared.release() }
                     try Task.checkCancellation()
-                    guard let result = try await Self.thumbnail(record),
+                    guard let result = try await GalleryFilesystemThumbnailCache.image(for: record),
                           !Task.isCancelled, requestGeneration == generation else { return }
-                    Self.fileThumbnails.setObject(result, forKey: key, cost: Int(result.size.width * result.size.height) * 4)
                     image = result
                 } catch { /* Keep the placeholder for offline or unreadable media. */ }
             }
             return
-        }
-    }
-
-    private static let fileThumbnails: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 160
-        cache.totalCostLimit = 48 * 1024 * 1024
-        return cache
-    }()
-
-    @concurrent private static func thumbnail(_ record: GalleryFilesystemMediaRecord) async throws -> UIImage? {
-        let lease = try record.lease()
-        defer { withExtendedLifetime(lease) {} }
-        switch record.mediaKind {
-        case .photo:
-            guard let source = CGImageSourceCreateWithURL(lease.url as CFURL, nil),
-                  let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 384
-                  ] as CFDictionary) else { return nil }
-            return UIImage(cgImage: pixels)
-        case .video:
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: lease.url))
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 384, height: 384)
-            return try await UIImage(cgImage: generator.image(at: .zero).image)
-        case .sharpScene:
-            return try SharpSceneArchiveAdapter.readThumbnail(from: lease.url)
         }
     }
 
@@ -129,7 +91,7 @@ struct GalleryThumbnail: View {
 
 /// Avoid decoding dozens of visible thumbnails at once on large albums.
 @MainActor
-private final class GalleryThumbnailGate {
+final class GalleryThumbnailGate {
     static let shared = GalleryThumbnailGate()
     private var active = 0
     private var waiters: [(UUID, CheckedContinuation<Void, Error>)] = []

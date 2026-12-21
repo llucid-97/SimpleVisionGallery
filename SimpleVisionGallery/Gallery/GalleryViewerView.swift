@@ -633,12 +633,20 @@ private struct GalleryViewerPane: View {
                     },
                     secondaryButton: .cancel())
             case let .filesystem(record):
-                return Alert(title: Text("Delete this file?"),
-                    message: Text("\(record.filename) will be permanently deleted if Trash is unavailable."),
-                    primaryButton: .destructive(Text("Move to Trash")) {
+                let fromRecycleBin = record.id.hasPrefix("filesystem.recycle.")
+                    || store.session(target.sessionID)?.isRecycleBin == true
+                return Alert(title: Text(fromRecycleBin ? "Delete permanently?" : "Move to Recycle Bin?"),
+                    message: Text(fromRecycleBin
+                        ? "\(record.filename) will be permanently deleted."
+                        : "\(record.filename) will be moved to the app's Recycle Bin."),
+                    primaryButton: .destructive(Text(fromRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")) {
                         pendingDelete = nil
                         store.enqueueFileTransfer(.filesystem(record), copying: false) {
-                            try await GalleryFilesystemAlbumService.shared.delete(record)
+                            if fromRecycleBin {
+                                try await GalleryFilesystemAlbumService.shared.deletePermanently(record)
+                            } else {
+                                try await GalleryFilesystemAlbumService.shared.delete(record)
+                            }
                             NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
                                 object: nil, userInfo: ["sourceIdentifierSet": Set([record.id])])
                         }
@@ -889,7 +897,7 @@ private struct GalleryViewerPane: View {
                         filesystemRecordID: record.id, sourceAlbumID: session.sourceAlbumID)
                 }
             } label: { Label("Move", systemImage: "arrowshape.turn.up.right") }
-            .disabled(session.currentItem == nil)
+            .disabled(session.currentItem == nil || isInRecycleBin)
             .accessibilityIdentifier("gallery-viewer-move")
 
             Button {
@@ -908,13 +916,13 @@ private struct GalleryViewerPane: View {
                 }
                 deleteQueue.enqueueRecycle(item: item, sourceAlbumID: session.sourceAlbumID, sessionID: session.id)
             } label: {
-                Label(isFilesystemItem ? "Delete File" : (isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin"),
-                    systemImage: isFilesystemItem ? "trash" : (isInRecycleBin ? "trash.slash" : "trash"))
+                Label(isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin",
+                    systemImage: isInRecycleBin ? "trash.slash" : "trash")
             }
             .disabled(session.currentItem == nil)
-            .accessibilityLabel(isFilesystemItem ? "Delete File" : (isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin"))
+            .accessibilityLabel(isInRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")
             .accessibilityIdentifier("gallery-viewer-recycle")
-            .accessibilityHint(isFilesystemItem ? "Moves this file to Trash after confirmation." : (isInRecycleBin ? "Permanently deletes this item after confirmation." : "Moves this item to the Recycle Bin."))
+            .accessibilityHint(isInRecycleBin ? "Permanently deletes this item after confirmation." : "Moves this item to the Recycle Bin.")
 
             Button {
                 actionError = nil
@@ -929,7 +937,7 @@ private struct GalleryViewerPane: View {
     }
 
     private var isInRecycleBin: Bool {
-        GalleryRecycleBin.isRecycleBinTitle(session.albumTitle)
+        session.isRecycleBin
     }
 
     @ViewBuilder
@@ -1005,7 +1013,6 @@ private struct GalleryViewerPane: View {
         sharp.endComparison(owner: session.id, media: media)
     }
 
-    private var isFilesystemItem: Bool { session.currentItem?.filesystemRecord != nil }
 }
 
 private struct GallerySharpControlBar: View {
@@ -1200,6 +1207,7 @@ private struct GalleryViewerMoveSheet: View {
     }
 
     private var destinations: [GalleryAlbum] {
+        guard store.session(sessionID)?.isRecycleBin != true else { return [] }
         let recentIDs = Set(query.isEmpty ? recentDestinations.map(\.id) : [])
         let currentItem = store.session(sessionID)?.currentItem
         return GalleryAlbumSearch.filter(availableAlbums.filter {
@@ -1212,6 +1220,7 @@ private struct GalleryViewerMoveSheet: View {
     }
 
     private var recentDestinations: [GalleryAlbum] {
+        guard store.session(sessionID)?.isRecycleBin != true else { return [] }
         let item = store.session(sessionID)?.currentItem
         return GalleryMoveHistory.shared.recentAlbums(from: availableAlbums,
             excluding: store.session(sessionID)?.albumID)
@@ -1230,7 +1239,8 @@ private struct GalleryViewerMoveSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Toggle("Copy", isOn: $copyMode)
-                if store.session(sessionID)?.currentItem?.isSharpScene != true {
+                if store.session(sessionID)?.currentItem?.isSharpScene != true,
+                   store.session(sessionID)?.isRecycleBin != true {
                     Section("Create a Photos album") {
                         TextField("Album name", text: $newAlbumName)
                         Button(copyMode ? "Create and Copy" : "Create and Move") {
@@ -1252,8 +1262,10 @@ private struct GalleryViewerMoveSheet: View {
                 if query.isEmpty, !recentDestinations.isEmpty {
                     Section("Recent destinations") {
                         ForEach(recentDestinations) { album in
-                            Button(album.title) {
+                            Button {
                                 chooseAlbum(album)
+                            } label: {
+                                Label(album.title, systemImage: album.sourceSymbol)
                             }
                         }
                     }
@@ -1261,7 +1273,7 @@ private struct GalleryViewerMoveSheet: View {
                 Section(copyMode ? "Copy to album" : "Move to album") {
                     ForEach(destinations) { album in
                         Button { chooseAlbum(album) } label: {
-                            Label(album.title, systemImage: album.filesystemAlbum == nil ? "rectangle.stack" : "folder")
+                        Label(album.title, systemImage: album.sourceSymbol)
                         }
                     }
                 }
@@ -1292,9 +1304,10 @@ private struct GalleryViewerMoveSheet: View {
         }
         if item.filesystemRecord != nil || album.filesystemAlbum != nil || copyMode {
             let copying = copyMode
+            let sourceAlbum = self.sourceAlbum
             store.enqueueFileTransfer(item, copying: copying) {
-                if copying { try await GalleryFilesystemTransfer.copy(item: item, to: album) }
-                else { try await GalleryFilesystemTransfer.move(item: item, to: album) }
+                if copying { try await GalleryFilesystemTransfer.copy(item: item, to: album, sourceAlbum: sourceAlbum) }
+                else { try await GalleryFilesystemTransfer.move(item: item, to: album, sourceAlbum: sourceAlbum) }
             }
             dismiss()
             return
@@ -1313,6 +1326,11 @@ private struct GalleryViewerMoveSheet: View {
 
     private var canRemoveFromSource: Bool {
         store.session(sessionID)?.canRemoveFromSourceAlbum == true
+    }
+
+    private var sourceAlbum: GalleryAlbum? {
+        guard let albumID = store.session(sessionID)?.albumID else { return nil }
+        return availableAlbums.first { $0.id == albumID }
     }
 }
 

@@ -104,8 +104,8 @@ struct GalleryViewerSnapshot {
     var committedNativeRemovals = IndexSet()
     var filesystemRecords: [GalleryFilesystemMediaRecord] = []
 
-    var nativeCount: Int { displayOrder?.count ?? fetch.count }
-    var count: Int { nativeCount + filesystemRecords.count }
+    var count: Int { displayOrder?.count ?? fetch.count }
+    var nativeCount: Int { count - filesystemRecords.count }
 }
 
 @MainActor
@@ -128,9 +128,12 @@ fileprivate final class GalleryViewerPlaylist {
         self.snapshot = snapshot
         index = GalleryPlaylistIndex(originalCount: snapshot.count)
         index.remove(snapshot.committedNativeRemovals)
-        filesystemPositionByID = Dictionary(uniqueKeysWithValues: snapshot.filesystemRecords.enumerated().map {
-            ($1.id, snapshot.nativeCount + $0)
-        })
+        filesystemPositionByID = [:]
+        if let order = snapshot.displayOrder {
+            for (position, source) in order.enumerated() where source < 0 {
+                filesystemPositionByID[snapshot.filesystemRecords[~source].id] = position
+            }
+        }
         displayIndexBySource = snapshot.displayOrder.map { order in
             Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
         }
@@ -138,13 +141,13 @@ fileprivate final class GalleryViewerPlaylist {
 
     func displayIndex(forSource sourceIndex: Int) -> Int? {
         if let displayIndexBySource { return displayIndexBySource[sourceIndex] }
-        return sourceIndex < snapshot.nativeCount ? sourceIndex : nil
+        return sourceIndex < snapshot.count ? sourceIndex : nil
     }
 
     func item(at displayIndex: Int) -> GalleryMediaItem? {
         guard displayIndex >= 0, displayIndex < index.originalCount, !index.removed.contains(displayIndex) else { return nil }
-        if displayIndex >= snapshot.nativeCount {
-            let filesystemIndex = displayIndex - snapshot.nativeCount
+        if let source = snapshot.displayOrder?[displayIndex], source < 0 {
+            let filesystemIndex = ~source
             guard snapshot.filesystemRecords.indices.contains(filesystemIndex) else { return nil }
             return .filesystem(snapshot.filesystemRecords[filesystemIndex])
         }
@@ -212,6 +215,9 @@ final class GalleryViewerSession: ObservableObject, Identifiable {
 
     var albumID: String { playlist.snapshot.album.id }
     var albumTitle: String { playlist.snapshot.album.title }
+    var isRecycleBin: Bool {
+        playlist.snapshot.album.virtualScope == .recycleBin || GalleryRecycleBin.isRecycleBin(playlist.snapshot.album)
+    }
     var sourceAlbumID: String? { playlist.snapshot.album.virtualScope == nil ? albumID : nil }
     var canRemoveFromSourceAlbum: Bool {
         let album = playlist.snapshot.album
@@ -450,7 +456,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
                 guard albumRefreshGeneration == generation else { return }
             }
         }
-        let sorted = result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let sorted = result.sorted { GalleryUnifiedOrder.albumPrecedes($0.title, $1.title) }
         let byID = Dictionary(sorted.map { ($0.id, $0) }, uniquingKeysWith: { _, newest in newest })
         for playlist in playlists.values {
             guard let refreshed = byID[playlist.snapshot.album.id] else { continue }
@@ -665,8 +671,8 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
     private func removeTransferredIDs(_ identifiers: Set<String>) {
         for playlist in Array(playlists.values) {
             let snapshot = playlist.snapshot
-            let nativeCount = snapshot.nativeCount
-            guard nativeCount > 0 else { continue }
+            let snapshotCount = snapshot.count
+            guard snapshotCount > 0 else { continue }
             var immediate = IndexSet()
             for session in sessions.values where session.playlist === playlist {
                 guard session.cursor != nil else { continue }
@@ -674,7 +680,7 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
                 let lower = max(0, position - 24)
                 let upper = min(playlist.index.count, position + 25)
                 for offset in lower..<upper {
-                    guard let displayIndex = session.orderedIndex(at: offset), displayIndex < nativeCount,
+                    guard let displayIndex = session.orderedIndex(at: offset), displayIndex < snapshotCount,
                           let item = playlist.item(at: displayIndex), identifiers.contains(item.localIdentifier) else { continue }
                     immediate.insert(displayIndex)
                 }
@@ -683,14 +689,14 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
             Task { @MainActor [weak self, weak playlist] in
                 guard let self, let playlist else { return }
                 var start = 0
-                while start < nativeCount {
+                while start < snapshotCount {
                     guard self.playlists[snapshot.id] === playlist,
-                          playlist.snapshot.nativeCount == nativeCount else { return }
-                    let end = min(start + 512, nativeCount)
+                          playlist.snapshot.count == snapshotCount else { return }
+                    let end = min(start + 512, snapshotCount)
                     var found = IndexSet()
                     for displayIndex in start..<end where !playlist.index.removed.contains(displayIndex) {
                         let source = snapshot.displayOrder?[displayIndex] ?? displayIndex
-                        if identifiers.contains(snapshot.fetch.object(at: source).localIdentifier) { found.insert(displayIndex) }
+                        if source >= 0, identifiers.contains(snapshot.fetch.object(at: source).localIdentifier) { found.insert(displayIndex) }
                     }
                     self.applyRemovals(found, to: playlist)
                     start = end

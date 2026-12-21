@@ -40,10 +40,13 @@
 		6F146309645D245DDC8F53A3 /* GalleryViewerMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C1D395DA5886CA943473854 /* GalleryViewerMedia.swift */; };
 		7F088CE7A4CF20D082770FCA /* GalleryLightShaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = 031BC38E416CEA68806A9A07 /* GalleryLightShaders.metal */; };
 		819D89F7C2B45109CBE8BC65 /* GalleryFilesystemModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C858EDDE67BAD7C75BDCB938 /* GalleryFilesystemModels.swift */; };
+		8586EC6817BE8CD2E4761AD3 /* GalleryFilesystemThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 856B0F72FD2EB34F6C776E48 /* GalleryFilesystemThumbnailCache.swift */; };
+		8668ED39224AE2F831E1746F /* GalleryFilesystemRecycleBin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00AC349A6B083ABE862CD652 /* GalleryFilesystemRecycleBin.swift */; };
 		90D1A8F7A3915EC497574229 /* GalleryVisibilityPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC8F866950CAFDB851D8B66F /* GalleryVisibilityPreferences.swift */; };
 		912FDD9878DE2E31C354A580 /* GalleryLeasedStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56A8337A391BA4C5F7F2831B /* GalleryLeasedStaging.swift */; };
 		94DDF5122FC7907AA6B30D45 /* SplatCore in Frameworks */ = {isa = PBXBuildFile; productRef = 1C2666871AB1ED8C09A73104 /* SplatCore */; };
 		95EAF4645E1CD7568F002982 /* GalleryThumbnail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24ED9326FD9E8200074BD4E9 /* GalleryThumbnail.swift */; };
+		980227575AA33A1E40A9DEFF /* GalleryUnifiedOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B292E4B333A8D40E083641 /* GalleryUnifiedOrder.swift */; };
 		98237573B83715285F8AEFA2 /* GalleryQueuedPhotoDeletion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 463104F01CA40D6C3DAC24FC /* GalleryQueuedPhotoDeletion.swift */; };
 		9A902FAAE483ED83E5FD559C /* GalleryFilesystemAlbumService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA13EBBB0B5A4A30151DA5 /* GalleryFilesystemAlbumService.swift */; };
 		A00352857C2BA9EB93D34479 /* GalleryShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9C21936B4D53C30AE3459E3B /* GalleryShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -57,6 +60,7 @@
 		D257E126F9B8DD08C133ACD0 /* GalleryShareInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 864785F6BA2F0D01A773D903 /* GalleryShareInboxView.swift */; };
 		D7B2A4A8B5F9C5D55F096CC6 /* GalleryShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13D6A14D12D49C0B95559FA /* GalleryShareInbox.swift */; };
 		D7D46C44EB3B44FD9E5EC048 /* GalleryAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDD5D3DFAB660942394B764D /* GalleryAppearance.swift */; };
+		D8B814E42A69B5CABFAF358C /* GalleryFilesystemThumbnailDiskStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DB1F02540FEE270403F435D /* GalleryFilesystemThumbnailDiskStore.swift */; };
 		DF6BE50B69A9B6B6FAB4E58E /* GalleryDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9DA221CDB824484CDE3DEA /* GalleryDesign.swift */; };
 		DFDE375080A78CCCC515B8C2 /* GalleryMediaItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFBF560A16CCB4FA12E0F890 /* GalleryMediaItem.swift */; };
 		E01E67E41BE8DDBF4A3C20AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20386C73BCE4ECFB9D4C029 /* Assets.xcassets */; };
@@ -93,6 +97,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		00AC349A6B083ABE862CD652 /* GalleryFilesystemRecycleBin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryFilesystemRecycleBin.swift; sourceTree = "<group>"; };
 		031BC38E416CEA68806A9A07 /* GalleryLightShaders.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = GalleryLightShaders.metal; sourceTree = "<group>"; };
 		0614148535E81D8E23B48FDB /* GalleryViewerWindows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerWindows.swift; sourceTree = "<group>"; };
 		0724E220817D816AA86AD6F0 /* SimpleVisionGallery.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SimpleVisionGallery.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -125,10 +130,12 @@
 		739DD13876C12732D26A60F2 /* SharpPortalRealityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpPortalRealityView.swift; sourceTree = "<group>"; };
 		73F3275C94BF86DDA0E3C502 /* GalleryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryManager.swift; sourceTree = "<group>"; };
 		84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExperimentalSharpCoordinator.swift; sourceTree = "<group>"; };
+		856B0F72FD2EB34F6C776E48 /* GalleryFilesystemThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryFilesystemThumbnailCache.swift; sourceTree = "<group>"; };
 		864785F6BA2F0D01A773D903 /* GalleryShareInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryShareInboxView.swift; sourceTree = "<group>"; };
 		866A12F6C00CD0595C86F0E0 /* SharpHemisphereImmersiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpHemisphereImmersiveView.swift; sourceTree = "<group>"; };
 		8B060BF74FAB224A9E915D1E /* GalleryViewerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerStore.swift; sourceTree = "<group>"; };
 		9C21936B4D53C30AE3459E3B /* GalleryShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = GalleryShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		9DB1F02540FEE270403F435D /* GalleryFilesystemThumbnailDiskStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryFilesystemThumbnailDiskStore.swift; sourceTree = "<group>"; };
 		AB230BE8144576D3B7690E43 /* GalleryMediaGridLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryMediaGridLayout.swift; sourceTree = "<group>"; };
 		AC30CAD8A269CF0D80C2C8A6 /* GalleryNativeCaptureViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryNativeCaptureViewer.swift; sourceTree = "<group>"; };
 		AF7A151A881130E5690614ED /* GalleryShareInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryShareInput.swift; sourceTree = "<group>"; };
@@ -144,6 +151,7 @@
 		E089CD3B612A9405577483C8 /* GalleryThemeSamples.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryThemeSamples.swift; sourceTree = "<group>"; };
 		E108BE373AD34DDDB78D6FCA /* GalleryThumbnailSizePopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryThumbnailSizePopover.swift; sourceTree = "<group>"; };
 		E6DA13EBBB0B5A4A30151DA5 /* GalleryFilesystemAlbumService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryFilesystemAlbumService.swift; sourceTree = "<group>"; };
+		E8B292E4B333A8D40E083641 /* GalleryUnifiedOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryUnifiedOrder.swift; sourceTree = "<group>"; };
 		EC727E97AFC386B880C62EB5 /* SimpleVisionGalleryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimpleVisionGalleryApp.swift; sourceTree = "<group>"; };
 		EF220AE0ED3F9EEA729494DB /* GalleryMoveHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryMoveHistory.swift; sourceTree = "<group>"; };
 		F13D6A14D12D49C0B95559FA /* GalleryShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryShareInbox.swift; sourceTree = "<group>"; };
@@ -175,6 +183,9 @@
 				E6DA13EBBB0B5A4A30151DA5 /* GalleryFilesystemAlbumService.swift */,
 				6C5B3C764F0DC0428B5D189B /* GalleryFilesystemInfoView.swift */,
 				C858EDDE67BAD7C75BDCB938 /* GalleryFilesystemModels.swift */,
+				00AC349A6B083ABE862CD652 /* GalleryFilesystemRecycleBin.swift */,
+				856B0F72FD2EB34F6C776E48 /* GalleryFilesystemThumbnailCache.swift */,
+				9DB1F02540FEE270403F435D /* GalleryFilesystemThumbnailDiskStore.swift */,
 				60389B2E7A172BF398EB2871 /* GalleryFilesystemTransfer.swift */,
 				56A8337A391BA4C5F7F2831B /* GalleryLeasedStaging.swift */,
 				73F3275C94BF86DDA0E3C502 /* GalleryManager.swift */,
@@ -188,6 +199,7 @@
 				C9161C33EA709F2324FE045C /* GallerySpatialVideoView.swift */,
 				24ED9326FD9E8200074BD4E9 /* GalleryThumbnail.swift */,
 				6B781F544AB9EDF7164A7619 /* GalleryThumbnailDelivery.swift */,
+				E8B292E4B333A8D40E083641 /* GalleryUnifiedOrder.swift */,
 				4ED24C9F5802957F50BE301C /* GalleryView.swift */,
 				6C1D395DA5886CA943473854 /* GalleryViewerMedia.swift */,
 				0EAC331A25232048198DD530 /* GalleryViewerPreferences.swift */,
@@ -395,6 +407,9 @@
 				9A902FAAE483ED83E5FD559C /* GalleryFilesystemAlbumService.swift in Sources */,
 				05BA4D911B3077347CC02D85 /* GalleryFilesystemInfoView.swift in Sources */,
 				819D89F7C2B45109CBE8BC65 /* GalleryFilesystemModels.swift in Sources */,
+				8668ED39224AE2F831E1746F /* GalleryFilesystemRecycleBin.swift in Sources */,
+				8586EC6817BE8CD2E4761AD3 /* GalleryFilesystemThumbnailCache.swift in Sources */,
+				D8B814E42A69B5CABFAF358C /* GalleryFilesystemThumbnailDiskStore.swift in Sources */,
 				1E7AA0B17102A92FC71859C4 /* GalleryFilesystemTransfer.swift in Sources */,
 				F00E86CF97859A6D821E32B1 /* GalleryHoverIcon.swift in Sources */,
 				0C744A11A0DDC722849802D7 /* GalleryLeasedStaging.swift in Sources */,
@@ -416,6 +431,7 @@
 				95EAF4645E1CD7568F002982 /* GalleryThumbnail.swift in Sources */,
 				F96FB16641FC5655FC4AB438 /* GalleryThumbnailDelivery.swift in Sources */,
 				5764123DEBD4FA011BEB799D /* GalleryThumbnailSizePopover.swift in Sources */,
+				980227575AA33A1E40A9DEFF /* GalleryUnifiedOrder.swift in Sources */,
 				37188A903CF89BAB9C5BF31C /* GalleryView.swift in Sources */,
 				29E64478D7EBAFC8EAE3302E /* GalleryViewerBacking.swift in Sources */,
 				6F146309645D245DDC8F53A3 /* GalleryViewerMedia.swift in Sources */,

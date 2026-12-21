@@ -73,6 +73,17 @@ struct GalleryDeleteRequest {
     /// Check a stale fetch and a pending rollback through newly created playlists.
     @MainActor static func main() {
         let manager = GalleryManager(), queue = GalleryDeleteQueue.shared
+        let mixed = GalleryManager()
+        mixed.assetDisplayOrder = [~0, 2, ~1, 0, 1]
+        mixed.currentFilesystemRecords = [.init(id: "file-A"), .init(id: "file-B")]
+        mixed.backingTotalAssetCount = 5
+        let mixedStore = Store()
+        let mixedID = mixedStore.createSession(from: mixed, at: 2)!
+        let mixedPlaylist = mixedStore.sessions[mixedID]!.playlist
+        precondition(mixedPlaylist.index.count == 5)
+        precondition(mixedPlaylist.filesystemPositionByID == ["file-A": 0, "file-B": 2])
+        precondition(mixedPlaylist.displayIndex(forSource: 0) == 3)
+        precondition(mixedPlaylist.displayIndex(forSource: 1) == 4)
         let b = PHAsset(localIdentifier: "B")
         let request = GalleryDeleteRequest(target: .photos("B", sourceAlbumID: "album"), action: .recycle)
         manager.committedPhotoDeletes["B"] = request; manager.committedPhotoAssets["B"] = b
