@@ -127,8 +127,10 @@ nonisolated enum ERP180Pipeline {
         let prepared = try ERP180PreparedImage.prepare(consume erp)
         let prepareSeconds = ProcessInfo.processInfo.systemUptime - prepareStart
         let spool = Mutex(try ERP180GaussianSpool(in: stagingDirectory, preset: preset))
-        let views = preset.views
-        let focalLength = Float(preset.focalLengthPx)
+        // Scaffold predictions supply depth evidence only. Never spool or bake
+        // their splats alongside the high-resolution crops.
+        let coarseCount = preset == .highPPD ? ERP180Rig.defaultSevenView.count : 0
+        let views = (preset == .highPPD ? ERP180Rig.defaultSevenView : []) + preset.views
         var resampleSeconds = 0.0
         var inferenceSeconds = Array(repeating: 0.0, count: views.count)
         var inputCounts = Array(repeating: 0, count: views.count)
@@ -186,7 +188,13 @@ nonisolated enum ERP180Pipeline {
                         try Task.checkCancellation()
                         let count = try await spoolCrop(job.index, job.cloud) { records in
                             try Task.checkCancellation()
-                            try spool.withLock { try $0.append(cropID: job.index, records: records) }
+                            try spool.withLock { spool in
+                                if job.index < coarseCount {
+                                    try spool.appendScaffold(cropID: job.index, records: records)
+                                } else {
+                                    try spool.append(cropID: job.index - coarseCount, records: records)
+                                }
+                            }
                             return records.count
                         }
                         return .spooled(index: job.index, count: count,
@@ -201,7 +209,7 @@ nonisolated enum ERP180Pipeline {
                     group.addTask {
                         try Task.checkCancellation()
                         let start = ProcessInfo.processInfo.systemUptime
-                        let cloud = try await inference(job.index, job.image, focalLength)
+                        let cloud = try await inference(job.index, job.image, Float(views[job.index].preset.focalLengthPx))
                         return .predicted(index: job.index, cloud: cloud, started: job.started,
                                           seconds: ProcessInfo.processInfo.systemUptime - start)
                     }
@@ -212,7 +220,8 @@ nonisolated enum ERP180Pipeline {
 
         try Task.checkCancellation()
         let mergeStart = ProcessInfo.processInfo.systemUptime
-        let inputName = relativeSourcePath(inputURL, relativeTo: outputDirectory)
+        // The camera travels in the shared archive. Keep local folder names private.
+        let inputName = inputURL.lastPathComponent
         let diagnostics = try spool.withLock {
             try $0.finish(toPLYURL: stagedPLY, sourceImage: inputName, mode: mode, maxSplats: maxSplats)
         }
@@ -225,10 +234,11 @@ nonisolated enum ERP180Pipeline {
         let manifest = makeManifest(
             width: width, height: height, inputURL: inputURL, inputName: inputName, model: model, preset: preset,
             diagnostics: diagnostics, mode: mode, maxSplats: maxSplats,
-            inputCounts: inputCounts, validCropPixels: validCropPixels,
+            inputCounts: Array(inputCounts.dropFirst(coarseCount)), validCropPixels: Array(validCropPixels.dropFirst(coarseCount)),
             timings: ["prepareSRGBSeconds": prepareSeconds,
                       "resamplingSeconds": resampleSeconds,
-                      "inferenceSecondsByCrop": inferenceSeconds,
+                      "scaffoldInferenceSeconds": Array(inferenceSeconds.prefix(coarseCount)),
+                      "inferenceSecondsByCrop": Array(inferenceSeconds.dropFirst(coarseCount)),
                       "mergeAndWriteSeconds": mergeSeconds,
                       "totalSeconds": totalSeconds]
         )
@@ -254,17 +264,6 @@ nonisolated enum ERP180Pipeline {
                                     manifestURL: manifestURL, diagnostics: diagnostics)
     }
 
-    private static func relativeSourcePath(_ source: URL, relativeTo directory: URL) -> String {
-        let sourceParts = source.standardizedFileURL.pathComponents
-        let baseParts = directory.standardizedFileURL.pathComponents
-        var shared = 0
-        while shared < min(sourceParts.count, baseParts.count), sourceParts[shared] == baseParts[shared] {
-            shared += 1
-        }
-        let upward = Array(repeating: "..", count: baseParts.count - shared)
-        return (upward + sourceParts.dropFirst(shared)).joined(separator: "/")
-    }
-
     private static func makeManifest(
         width: Int, height: Int, inputURL: URL, inputName: String, model: ERP180ModelMetadata, preset: ERP180RigPreset,
         diagnostics: ERP180MergeDiagnostics, mode: ERP180OwnershipMode,
@@ -285,6 +284,8 @@ nonisolated enum ERP180Pipeline {
         let scales = diagnostics.scales
         let scaleInfo: [String: Any] = [
             "factors": scales.scales,
+            "logDepthCoefficients": scales.logDepthCoefficients,
+            "scaffoldScales": scales.scaffoldScales,
             "logScales": scales.logScales,
             "unclampedLogScales": scales.unclampedLogScales,
             "clamped": scales.clamped,
@@ -311,8 +312,8 @@ nonisolated enum ERP180Pipeline {
                      "focalLengthPx": preset.focalLengthPx,
                      "disparityFactor": preset.focalLengthPx / Double(ERP180Spec.cropSize),
                      "principalPoint": ERP180Spec.principalPoint,
-                     "binCountPhi": ERP180Spec.binCountPhi,
-                     "binCountTheta": ERP180Spec.binCountTheta],
+                     "binCountPhi": preset == .highPPD ? ERP180DepthFit.dimension : ERP180Spec.binCountPhi,
+                     "binCountTheta": preset == .highPPD ? ERP180DepthFit.dimension : ERP180Spec.binCountTheta],
             "rig": rig,
             "model": ["checkpointHash": model.modelHash.map { $0 as Any } ?? NSNull(),
                       "sharpRevision": model.sharpRevision.map { $0 as Any } ?? NSNull(),

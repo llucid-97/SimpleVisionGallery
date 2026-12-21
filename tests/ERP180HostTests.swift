@@ -190,7 +190,7 @@ func runHighPPDRigGroup() {
     check(preset.viewCount == 19 && views.count == 19, "high PPD has nineteen views")
     check(near(preset.fovRadians, 48 * .pi / 180) && near(preset.t, tan(24 * .pi / 180)), "high PPD FOV and tangent")
     check(near(preset.focalLengthPx, 1536 / (2 * tan(24 * .pi / 180))) && near(preset.focalLengthPx, 1724.956242358438, 1e-9), "high PPD focal length")
-    check(near(preset.featherDeltaRadians, 1.5 * .pi / 180), "high PPD feather width")
+    check(near(preset.featherDeltaRadians, 4 * .pi / 180), "high PPD feather width")
     let betaDegrees = [39.0, 70.5, 78.0]
     for ring in 0..<3 {
         for m in 0..<6 {
@@ -232,12 +232,12 @@ func runHighPPDRigGroup() {
     check(ownership?.feathered == true && live.count == 3 && live.allSatisfy { near($0, 1.0 / 3, 1e-6) },
           "high PPD limiting three-way feather")
 
-    // A 0.75° gap gives the second crop half the owner's unnormalized weight.
+    // A 2° gap gives the second crop half the owner's unnormalized weight.
     let depths = ERP180GaussianMerger.alignedDepthMaps(maps, scales: aligned.scales)
-    for (gap, expected) in [(0.75, 1.0 / 3), (1.51, 0.0)] {
+    for (gap, expected) in [(2.0, 1.0 / 3), (4.01, 0.0)] {
         let d = ray(phi: (39 - gap) * .pi / 360, theta: 0)
         let seam = ERP180GaussianMerger.ownership(direction: d, maps: depths, preset: preset)!
-        check(seam.feathered && near(seam.weights[seam.candidates.firstIndex(of: 1)!], expected),
+        check(seam.feathered == (gap < 4) && near(seam.weights[seam.candidates.firstIndex(of: 1)!], expected),
               "high PPD feather at gap \(gap)")
     }
     check(!ERP180GaussianMerger.validate(gaussian(0.5, 0, 1), crop: 0, preset: preset),
@@ -264,6 +264,39 @@ func runHighPPDRigGroup() {
 
 func gaussian(_ x: Float, _ y: Float, _ z: Float, _ color: Float = 0, _ opacity: Float = 0, _ scale: Float = -2, _ q: (Float,Float,Float,Float) = (1,0,0,0)) -> ERP180LocalGaussian {
     ERP180LocalGaussian(x:x,y:y,z:z,fDC0:color,fDC1:color,fDC2:color,opacityLogit:opacity,scale0:scale,scale1:scale,scale2:scale,rotW:q.0,rotX:q.1,rotY:q.2,rotZ:q.3)
+}
+
+func runWarpChecks() {
+    let source = gaussian(0.24, -0.17, 1.3)
+    let coefficients = SIMD8<Double>(0.4, 0.12, -0.18, 0.08, 0.03, -0.09, 0, 0)
+    let t = ERP180RigPreset.highPPD.t
+    let fit = ERP180Alignment.evaluate(coefficients, at: source.mean, tangent: t)
+    let warped = ERP180GaussianWarp.apply(source, logScale: fit.value, gradient: fit.gradient)!
+
+    // Use finite differences of the position map as an independent Jacobian.
+    func position(_ p: SIMD3<Double>) -> SIMD3<Double> {
+        let u = p.x / (p.z * t), v = p.y / (p.z * t)
+        let g = 0.4 + 0.12*u - 0.18*v + 0.08*u*v + 0.03*u*u - 0.09*v*v
+        return exp(g) * p
+    }
+    check(simd_distance(position(source.mean), warped.mean) < 1e-6, "quadratic log-depth position")
+    var j = matrix_identity_double3x3
+    for i in 0..<3 {
+        let h = j[i] * 1e-5
+        j[i] = (position(source.mean + h) - position(source.mean - h)) / 2e-5
+    }
+    let expected = exp(-4.0) * (j * j.transpose) // input sigma = exp(-2)
+    let r = matrix(warped.localQuaternion.normalized)
+    let variances = SIMD3(exp(2 * Double(warped.scale0)), exp(2 * Double(warped.scale1)), exp(2 * Double(warped.scale2)))
+    let actual = r * simd_double3x3(diagonal: variances) * r.transpose
+    for i in 0..<3 {
+        check(simd_distance(actual[i], expected[i]) < 1e-6, "warped covariance column matches finite differences")
+    }
+    let shell = ERP180GaussianWarp.compressedRadius
+    check(shell(58, 80) == 58 && near((shell(58.00001, 80) - 58) / 1e-5, 1, 1e-6),
+          "far shell joins the identity with unit slope")
+    check(near(ERP180GaussianWarp.compressedRadius(1000), 80), "default far shell approaches 80 m")
+    print("PASS quadratic log-depth, covariance Jacobian and smooth radial shell")
 }
 
 func runMergeGroups() throws {
@@ -316,8 +349,12 @@ func runMergeGroups() throws {
     for b in 100..<164 { maps[2][b]=0.4;maps[3][b]=0.4+log(3) }
     let dis=ERP180GaussianMerger.solveScales(maps)
     check(dis.components.contains{$0.unanchored && $0.members == [2,3]},"disconnected component recorded")
-    check(near(dis.scales[2],1) && near(dis.scales[3],0.5),"disconnected component locally anchored and clipped")
-    check(dis.clamped[3] && near(dis.unclampedLogScales[3],-log(3),1e-10) && near(dis.scales[3],0.5),"independent scale clipping")
+    check(near(dis.scales[2],1) && near(dis.scales[3],1.0/3),"disconnected component locally anchored")
+    check(!dis.clamped[3] && near(dis.unclampedLogScales[3],-log(3),1e-10),"threefold correction survives")
+    for b in 100..<164 { maps[3][b]=0.4+log(30); maps[4][b]=0.4-log(120) }
+    let bounded = ERP180GaussianMerger.solveScales(maps)
+    check(bounded.clamped[3] && bounded.clamped[4] && near(bounded.scales[3],0.05) && near(bounded.scales[4],100),
+          "independent scale clipping at 0.05 and 100")
     let empty=ERP180GaussianMerger.solveScales(Array(repeating:[Double?](repeating:nil,count:ERP180GaussianMerger.binCount),count:7))
     check(empty.scales.allSatisfy{$0==1} && empty.edges.isEmpty,"empty evidence maps")
     print("PASS invariant 6: scale alignment")
@@ -375,8 +412,8 @@ func runMergeGroups() throws {
     check(!hard.feathered && hard.weights.filter{$0>0}.count==1,"hard mode")
     good[1][b]=log(1.10)
     check(ERP180GaussianMerger.ownership(direction:bisector,maps:good)!.feathered,"depth disagreement exactly log(1.10) still feathers")
-    good[1][b]=log(1.11)
-    check(!ERP180GaussianMerger.ownership(direction:bisector,maps:good)!.feathered,"greater-than-10% depth conflict fallback")
+    good[1][b]=log(1.50)
+    check(!ERP180GaussianMerger.ownership(direction:bisector,maps:good)!.feathered,"50% depth conflict fallback")
     check(ERP180GaussianMerger.ownership(direction:SIMD3(1,0,0),maps:emptyMaps)==nil,"z=0 rejected")
     let local=gaussian(2,0,1)
     check(!ERP180GaussianMerger.validate(local,crop:0),"outside source crop rejected")
@@ -395,7 +432,7 @@ func runMergeGroups() throws {
                              gaussian(Float(local2.x),Float(local2.y),Float(local2.z),0,duplicateAlpha),
                              gaussian(Float(local2.x),Float(local2.y),Float(local2.z),0,duplicateAlpha)]] + Array(repeating:[],count:4)
     let duplicates=try ERP180GaussianMerger.merge(duplicateInputs).records.filter{$0.vertexID==0}
-    check(duplicates.count==2 && duplicates.allSatisfy{near($0.alpha,0.45,1e-5)},"bisector duplicate opacity is feathered")
+    check(duplicates.count==2 && duplicates.allSatisfy{near($0.alpha,1 - sqrt(0.1),1e-5)},"bisector duplicate opacity is feathered")
     print("PASS ownership duplicate merge")
     print("PASS invariant 7: ownership and rejection")
 
@@ -437,14 +474,14 @@ func runMergeGroups() throws {
     try FileManager.default.createDirectory(at:capRoot,withIntermediateDirectories:true)
     try Data().write(to:capRoot.appendingPathComponent(".delete"))
     defer { try? FileManager.default.removeItem(at:capRoot) }
-    // This interior splat has alpha 0.7. The 0.9 seam splats feather to 0.45,
+    // This interior splat has alpha 0.7. The 0.9 seam splats feather to about 0.684,
     // so a cap must keep them ahead of the brighter rendered interior.
     var seamInputs = duplicateInputs
     seamInputs[0] = [gaussian(0, 0, 1, 0, Float(ERP180LocalGaussian.logit(0.7)))] + seamInputs[0]
     let seamCap = try ERP180GaussianMerger.merge(seamInputs, maxSplats: 4).records
     check(seamCap.map(\.cropID) == [0, 0, 0, 2] && seamCap.map(\.vertexID) == [1, 2, 3, 0],
           "pre-feather cap keeps seam splats and uses crop/vertex ties")
-    check(seamCap.allSatisfy { near($0.alpha, 0.45, 1e-5) }, "cap preserves feathered output opacity")
+    check(seamCap.allSatisfy { near($0.alpha, 1 - sqrt(0.1), 1e-5) }, "cap preserves feathered output opacity")
     let seamSpool = try ERP180GaussianSpool(in: capRoot)
     for (crop, records) in seamInputs.enumerated() { try seamSpool.append(cropID: crop, records: records) }
     let seamURL = capRoot.appendingPathComponent("seam.ply")
@@ -498,8 +535,7 @@ func referenceCropPixel(_ source:ERP180PreparedImage, view:ERP180RigView, u:Int,
     let ax=(px+0.5-768.0)/f, by=(py+0.5-768.0)/f
     let n=sqrt(ax*ax+by*by+1)
     let d=view.rotation*SIMD3(ax/n,by/n,1/n)
-    if d.z < 0 { return [128,128,128] }
-    let phi=atan2(d.x,d.z)
+    let phi=atan2(d.x,abs(d.z))
     let theta=atan2(-d.y,sqrt(d.x*d.x+d.z*d.z))
     var x=Double(source.width)*(phi/Double.pi+0.5)-0.5
     var y=Double(source.height)*(0.5-theta/Double.pi)-0.5
@@ -548,7 +584,9 @@ func runResamplerGroup() throws {
     check(clamped.validityMask?.allSatisfy{$0==1} == true,"clamped source still records valid geometric rays")
     let right=try ERP180CropResampler.resample(prepared:prepared,view:ERP180Rig.defaultSevenView[1])
     let back=(768*1536+1535), offset=back*3
-    check(right.validityMask?[back] == 0 && Array(right.rgb8[offset..<offset+3]) == [128,128,128],"back hemisphere fill and false mask")
+    check(right.validityMask?[back] == 0 && Array(right.rgb8[offset..<offset+3]) ==
+          referenceCropPixel(prepared, view: ERP180Rig.defaultSevenView[1], u: 1535, v: 768),
+          "reflected rim context stays outside the validity mask")
     print("PASS resampler: row orientation, alpha composite, validity fill")
 }
 
@@ -602,7 +640,7 @@ func runPipelineGroup() async throws {
     check(vertexBytes==56*retainedCount,"streamed spool PLY has exact vertex bytes")
     check(retainedCount>0,"spooled end-to-end merge retains geometry")
     let sidecar=try JSONSerialization.jsonObject(with:Data(contentsOf:result.cameraURL)) as! [String:Any]
-    check(sidecar["projection"] as? String=="immersive180" && sidecar["sourceImage"] as? String=="../Synthetic.ERP.PNG","streamed camera sidecar source and projection")
+    check(sidecar["projection"] as? String=="immersive180" && sidecar["sourceImage"] as? String=="Synthetic.ERP.PNG","streamed camera sidecar source and projection")
     let manifest=try JSONSerialization.jsonObject(with:Data(contentsOf:result.manifestURL)) as! [String:Any]
     check(manifest["specVersion"] as? Int==1 && manifest["metricScale"] as? Bool==true,"pipeline manifest provenance")
     print("PASS invariant 10: CGImage to seven crops to spooled PLY")
@@ -617,17 +655,21 @@ func runPipelineGroup() async throws {
         cropWillStart: { _ in highCalls += 1 },
         inferenceDidFinish: {
             highCleanups += 1
-            check(highCalls == 19 && !FileManager.default.fileExists(atPath: highPLY.path), "high PPD unload hook precedes merge output")
-        }, spoolCrop: { _, records, write in try write(records) }, inference: { _, _, focal in
-            check(near(Double(focal), ERP180RigPreset.highPPD.focalLengthPx, 1e-4), "high PPD inference focal length")
+            check(highCalls == 26 && !FileManager.default.fileExists(atPath: highPLY.path), "high PPD unload hook precedes merge output")
+        }, spoolCrop: { _, records, write in try write(records) }, inference: { index, _, focal in
+            let preset: ERP180RigPreset = index < 7 ? .standard : .highPPD
+            check(near(Double(focal), preset.focalLengthPx, 1e-4), "high PPD inference focal length")
             return [gaussian(0, 0, 1, 0, Float(ERP180LocalGaussian.logit(0.8)), -2)]
         })
-    check(highCleanups == 1 && highCalls == 19, "high PPD executes all 19 crops")
+    check(highCleanups == 1 && highCalls == 26, "high PPD executes seven scaffold then nineteen detail crops")
     let highSidecar = try JSONSerialization.jsonObject(with: Data(contentsOf: high.cameraURL)) as! [String: Any]
     check(near(highSidecar["fx"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9) && near(highSidecar["fy"] as! Double, ERP180RigPreset.highPPD.focalLengthPx, 1e-9), "high PPD camera focal fields")
     check(highSidecar["projection"] as? String == "immersive180" && highSidecar["cx"] as? Double == 768 && highSidecar["cy"] as? Double == 768, "high PPD camera projection and center")
     let highManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: high.manifestURL)) as! [String: Any]
     check(highManifest["preset"] as? String == "high_ppd", "high PPD preset recorded in manifest")
+    check(high.diagnostics.scales.scaffoldScales.count == 7 &&
+          high.diagnostics.scales.logDepthCoefficients.map(\.count) == Array(repeating: 6, count: 19),
+          "seven scaffold scales and six coefficients per detail view")
     check(high.diagnostics.retainedCounts == Array(repeating: 1, count: 19), "every axis survives uncapped")
     let highData = try Data(contentsOf: high.plyURL)
     let highVertexOffset = highData.range(of: Data("end_header\n".utf8))!.upperBound
@@ -779,6 +821,7 @@ func runPipelineSchedulingChecks() async throws {
         setbuf(stdout,nil)
         runMathGroups()
         runHighPPDRigGroup()
+        runWarpChecks()
         try runMergeGroups()
         try runResamplerGroup()
         try await runPipelineGroup()

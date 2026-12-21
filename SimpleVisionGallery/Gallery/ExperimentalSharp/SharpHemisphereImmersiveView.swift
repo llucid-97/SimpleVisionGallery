@@ -1,5 +1,7 @@
 #if os(visionOS)
 import ARKit
+import ImageIO
+import Metal
 import QuartzCore
 import RealityKit
 import SplatCore
@@ -85,6 +87,11 @@ final class SharpHemispherePresentation {
             do {
                 let root = try await SharpHemisphereRenderer.makeRoot(asset)
                 guard !Task.isCancelled, self.asset != nil else { return }
+                if let png = asset.sourceERPBackdropPNG,
+                   let shell = try? await Self.makeBackdrop(png) {
+                    root.addChild(shell)
+                }
+                guard !Task.isCancelled, self.asset != nil else { return }
                 if !positioned { _ = capturePose() }
                 root.scale = SIMD3(repeating: scaleMultiplier)
                 root.position.z = -distanceOffsetMeters
@@ -97,6 +104,54 @@ final class SharpHemispherePresentation {
         upload = task
         await task.value
         upload = nil
+    }
+
+    // Match SplatCore's archive shader on the forward half only. Opaque
+    // geometry draws before the transparent, depth-independent face layers.
+    private static func makeBackdrop(_ png: Data) async throws -> ModelEntity? {
+        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let texture = try await TextureResource(image: image,
+            options: .init(semantic: .color, mipmapsMode: .allocateAndGenerateAll))
+        try Task.checkCancellation()
+        let sampler = MTLSamplerDescriptor()
+        sampler.minFilter = .linear
+        sampler.magFilter = .linear
+        sampler.mipFilter = .linear
+        sampler.sAddressMode = .clampToEdge
+        sampler.tAddressMode = .clampToEdge
+        var material = UnlitMaterial()
+        material.color = .init(texture: .init(texture, sampler: .init(sampler)))
+        material.blending = .opaque
+        material.writesDepth = false
+        material.readsDepth = false
+
+        let segments = 128
+        var positions: [SIMD3<Float>] = []
+        var uv: [SIMD2<Float>] = []
+        var indices: [UInt32] = []
+        for row in 0...segments {
+            let v = Float(row) / Float(segments)
+            let latitude = Float.pi * (0.5 - v)
+            let ring: Float = row == 0 || row == segments ? 0 : cos(latitude)
+            for column in 0...segments {
+                let u = Float(column) / Float(segments)
+                let longitude = Float.pi * (u - 0.5)
+                let z: Float = column == 0 || column == segments ? 0 : -ring * cos(longitude)
+                positions.append(90 * SIMD3(ring * sin(longitude), sin(latitude), z))
+                uv.append([u, 1 - v])
+                guard row < segments, column < segments else { continue }
+                let a = UInt32(row * (segments + 1) + column)
+                let b = a + UInt32(segments + 1)
+                if row > 0 { indices += [a, b, a + 1] }
+                if row < segments - 1 { indices += [a + 1, b, b + 1] }
+            }
+        }
+        var mesh = MeshDescriptor(name: "Source ERP hemisphere")
+        mesh.positions = MeshBuffers.Positions(positions)
+        mesh.textureCoordinates = MeshBuffers.TextureCoordinates(uv)
+        mesh.primitives = .triangles(indices)
+        return try ModelEntity(mesh: MeshResource.generate(from: [mesh]), materials: [material])
     }
 
     private func capturePose() -> Bool {

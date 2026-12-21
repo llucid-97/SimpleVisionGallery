@@ -183,7 +183,7 @@ struct SharpPortalRealityView: View {
     /// v=0 at the bottom. This mesh explicitly applies the one required V flip.
     @MainActor
     fileprivate static func makeTileMesh(_ tiles: [PortalLayerTile],
-                                         translation: SIMD3<Float>) throws -> MeshResource {
+                                         translation: SIMD3<Float>, preserveCorners: Bool = false) throws -> MeshResource {
         var positions: [SIMD3<Float>] = []
         var textureCoordinates: [SIMD2<Float>] = []
         var indices: [UInt32] = []
@@ -195,8 +195,8 @@ struct SharpPortalRealityView: View {
         // that exposes the backdrop. Average positions within this depth layer
         // only, keeping separate vertices for the unrelated atlas UVs.
         var corners: [SIMD2<Int>: SIMD4<Float>] = [:]
-        corners.reserveCapacity(tiles.count)
-        for tile in tiles {
+        if !preserveCorners { corners.reserveCapacity(tiles.count) }
+        for tile in tiles where !preserveCorners {
             let x = tile.tileX, y = tile.tileY
             corners[[x, y], default: .zero] += SIMD4(tile.topLeftMeters, 1)
             corners[[x + 1, y], default: .zero] += SIMD4(tile.topRightMeters, 1)
@@ -218,7 +218,11 @@ struct SharpPortalRealityView: View {
 
             // Counter-clockwise from the viewer (+Z): bottom-left, bottom-right,
             // top-right, top-left. Keep separate indices for the UV seam.
-            positions.append(contentsOf: [
+            // Hemisphere exports already weld across faces. A second per-face
+            // average could move one side of a shared cube edge.
+            positions.append(contentsOf: preserveCorners ? [
+                tile.bottomLeftMeters, tile.bottomRightMeters, tile.topRightMeters, tile.topLeftMeters
+            ] : [
                 position(x, y + 1), position(x + 1, y + 1),
                 position(x + 1, y), position(x, y)
             ])
@@ -571,7 +575,7 @@ enum SharpHemisphereRenderer {
 
             for (depth, tiles) in Dictionary(grouping: face.asset.tiles, by: \.centerDepthMeters) {
                 try Task.checkCancellation()
-                let mesh = try SharpPortalRealityView.makeTileMesh(tiles, translation: .zero)
+                let mesh = try SharpPortalRealityView.makeTileMesh(tiles, translation: .zero, preserveCorners: true)
                 let model = ModelEntity(mesh: mesh, materials: [material])
                 faceRoot.addChild(model)
                 ordered.append((model, depth, face.kind.rawValue))

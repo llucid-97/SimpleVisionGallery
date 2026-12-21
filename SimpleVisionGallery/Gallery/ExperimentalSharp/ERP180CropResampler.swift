@@ -187,15 +187,10 @@ nonisolated enum ERP180CropResampler {
                 let outputPixel = row * size + column
                 let outputOffset = outputPixel * 3
 
-                guard world.z >= 0 else {
-                    destination[outputOffset] = 128
-                    destination[outputOffset + 1] = 128
-                    destination[outputOffset + 2] = 128
-                    mask?[outputPixel] = 0
-                    continue
-                }
-
-                let erp = worldRayToERPPixel(world, width: sourceWidth, height: sourceHeight)
+                // Reflect the crop context across the rim. Its predictions remain
+                // outside the valid hemisphere and are discarded during merging.
+                let reflected = SIMD3(world.x, world.y, abs(world.z))
+                let erp = worldRayToERPPixel(reflected, width: sourceWidth, height: sourceHeight)
                 let x = min(Double(sourceWidth - 1), max(0, erp.u))
                 let y = min(Double(sourceHeight - 1), max(0, erp.v))
                 let x0 = Int(floor(x))
@@ -220,7 +215,7 @@ nonisolated enum ERP180CropResampler {
                         + w11 * Double(source[p11 + channel])
                     destination[outputOffset + channel] = UInt8(min(255, max(0, floor(value + 0.5))))
                 }
-                mask?[outputPixel] = 1
+                mask?[outputPixel] = world.z >= 0 ? 1 : 0
             }
         }
         // GCD workers do not inherit Swift task cancellation. Check between batches.

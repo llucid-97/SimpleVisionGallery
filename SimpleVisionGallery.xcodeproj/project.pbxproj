@@ -13,11 +13,13 @@
 		08AFE6534E2BA74872B30FFE /* GalleryShareExtensionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CB6942E601C58496F167B04 /* GalleryShareExtensionViewController.swift */; };
 		0B1543465E4976AB14C0ED10 /* ERP180Spec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */; };
 		0C744A11A0DDC722849802D7 /* GalleryLeasedStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56A8337A391BA4C5F7F2831B /* GalleryLeasedStaging.swift */; };
+		0F5742D352883C571B8678B5 /* ERP180DepthFit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67D48536BAE2283DB6509D57 /* ERP180DepthFit.swift */; };
 		1609E548F24D03DE6DE5BC81 /* GalleryCinemaDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51001D77F49DBBC9CABD947 /* GalleryCinemaDesign.swift */; };
 		19C3E9CDCF1B1DBB5BECB35A /* GalleryAlbumSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FE38F44101D7C25A7551345 /* GalleryAlbumSearch.swift */; };
 		1E7AA0B17102A92FC71859C4 /* GalleryFilesystemTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60389B2E7A172BF398EB2871 /* GalleryFilesystemTransfer.swift */; };
 		22943B8706B74B316193C1A4 /* SharpSceneArchiveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B674118BDC0C90293E17600 /* SharpSceneArchiveBridge.swift */; };
 		2440D9467FDC752B5F2DD293 /* GalleryViewerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B060BF74FAB224A9E915D1E /* GalleryViewerStore.swift */; };
+		24482BC878FD20FCA0BFE4F8 /* ERP180Alignment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 644DCF79BDC445C875C8604C /* ERP180Alignment.swift */; };
 		29E64478D7EBAFC8EAE3302E /* GalleryViewerBacking.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B5BEE90C7C17C3144A2A20E /* GalleryViewerBacking.swift */; };
 		2C40B779A4DF327D41222D60 /* GalleryViewerPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EAC331A25232048198DD530 /* GalleryViewerPreferences.swift */; };
 		2FB10B926C544A684B26716C /* SplitPhotos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71E55A103BEE877B88B00F90 /* SplitPhotos.swift */; };
@@ -60,6 +62,7 @@
 		BCC4F822F88FD5B18AAAF432 /* GalleryViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F35B5FCA3A5755AD193429D /* GalleryViewerView.swift */; };
 		CCD928520834C44895479E20 /* GalleryShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13D6A14D12D49C0B95559FA /* GalleryShareInbox.swift */; };
 		CEA70B77F47AA075A3EB305B /* GalleryDeleteQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16021F5C126422A6550EF680 /* GalleryDeleteQueue.swift */; };
+		D133E944CB615ABDE1123353 /* ERP180GaussianWarp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328A859E4201F84992DD1866 /* ERP180GaussianWarp.swift */; };
 		D257E126F9B8DD08C133ACD0 /* GalleryShareInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 864785F6BA2F0D01A773D903 /* GalleryShareInboxView.swift */; };
 		D7A5550B533F4BCFBA4E12C6 /* SplitEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D39CAB3C5616C13EC100653A /* SplitEngine.swift */; };
 		D7A81498F307841E4ABBAB10 /* SplitFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 781F47CA22F1ED420116C70B /* SplitFolder.swift */; };
@@ -114,6 +117,7 @@
 		24ED9326FD9E8200074BD4E9 /* GalleryThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryThumbnail.swift; sourceTree = "<group>"; };
 		2B485FECB295CF2FF947BAD5 /* SimpleVisionGallery.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SimpleVisionGallery.entitlements; sourceTree = "<group>"; };
 		303F1875668E5CAF0C2C1CF3 /* GalleryShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = GalleryShareExtension.entitlements; sourceTree = "<group>"; };
+		328A859E4201F84992DD1866 /* ERP180GaussianWarp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180GaussianWarp.swift; sourceTree = "<group>"; };
 		33638641006B08538FACBC9F /* ERP180CropResampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180CropResampler.swift; sourceTree = "<group>"; };
 		3751DEA2F2365B048ADFA94C /* GalleryVirtualLibraryIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryVirtualLibraryIndex.swift; sourceTree = "<group>"; };
 		3B674118BDC0C90293E17600 /* SharpSceneArchiveBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharpSceneArchiveBridge.swift; sourceTree = "<group>"; };
@@ -130,6 +134,8 @@
 		5FDCA642BF4A5A5D4F76BCB5 /* GalleryDesignContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryDesignContext.swift; sourceTree = "<group>"; };
 		5FE38F44101D7C25A7551345 /* GalleryAlbumSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryAlbumSearch.swift; sourceTree = "<group>"; };
 		60389B2E7A172BF398EB2871 /* GalleryFilesystemTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryFilesystemTransfer.swift; sourceTree = "<group>"; };
+		644DCF79BDC445C875C8604C /* ERP180Alignment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180Alignment.swift; sourceTree = "<group>"; };
+		67D48536BAE2283DB6509D57 /* ERP180DepthFit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180DepthFit.swift; sourceTree = "<group>"; };
 		682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ERP180Spec.swift; sourceTree = "<group>"; };
 		6B781F544AB9EDF7164A7619 /* GalleryThumbnailDelivery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryThumbnailDelivery.swift; sourceTree = "<group>"; };
 		6C1D395DA5886CA943473854 /* GalleryViewerMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryViewerMedia.swift; sourceTree = "<group>"; };
@@ -242,8 +248,11 @@
 		3C72239A04FD8800F34ECE87 /* ExperimentalSharp */ = {
 			isa = PBXGroup;
 			children = (
+				644DCF79BDC445C875C8604C /* ERP180Alignment.swift */,
 				33638641006B08538FACBC9F /* ERP180CropResampler.swift */,
+				67D48536BAE2283DB6509D57 /* ERP180DepthFit.swift */,
 				F293E7738FDDF4CBAC578E72 /* ERP180GaussianMerger.swift */,
+				328A859E4201F84992DD1866 /* ERP180GaussianWarp.swift */,
 				BAFDAD472431DA0C9DBFD556 /* ERP180Pipeline.swift */,
 				682ADFB96AB72C9151C6D334 /* ERP180Spec.swift */,
 				84A2A7C1088FC7DEE3D3DA6C /* ExperimentalSharpCoordinator.swift */,
@@ -416,8 +425,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				24482BC878FD20FCA0BFE4F8 /* ERP180Alignment.swift in Sources */,
 				559F69139EC5E5AB99CF1382 /* ERP180CropResampler.swift in Sources */,
+				0F5742D352883C571B8678B5 /* ERP180DepthFit.swift in Sources */,
 				36A6C5692001366D05519E3C /* ERP180GaussianMerger.swift in Sources */,
+				D133E944CB615ABDE1123353 /* ERP180GaussianWarp.swift in Sources */,
 				39E47CD23C4B7AF2A478B8DF /* ERP180Pipeline.swift in Sources */,
 				0B1543465E4976AB14C0ED10 /* ERP180Spec.swift in Sources */,
 				EBA15628D442C84A0DAD62C1 /* ExperimentalSharpCoordinator.swift in Sources */,
@@ -761,7 +773,7 @@
 			repositoryURL = "https://github.com/llucid-97/SharpSceneViewer.git";
 			requirement = {
 				kind = revision;
-				revision = c7391125fbef129698ecf128fdcc50cff74cde38;
+				revision = 401a141217852235f77a72e5aeb8843e73e6e609;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

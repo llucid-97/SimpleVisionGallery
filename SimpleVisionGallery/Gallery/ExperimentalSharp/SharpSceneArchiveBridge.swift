@@ -24,6 +24,7 @@ nonisolated enum SharpSceneArchiveAdapter {
         guard let queue = device.makeCommandQueue() else { throw CocoaError(.featureUnsupported) }
         switch try SharpSceneArchive.read(from: url, device: device, commandQueue: queue) {
         case let .portal2d(asset, png, _): return .portal2d(asset, backdropPNG: png)
+        // The asset carries sourceERPBackdropPNG when present, including nil for legacy scenes.
         case let .hemisphere180(asset, _): return .hemisphere180(asset)
         }
     }
