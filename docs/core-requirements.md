@@ -43,6 +43,17 @@ After choosing a Move destination, capture the exact displayed item and destinat
 
 A failed item returns with an error; successful items stay moved. Keep queue order, visible pending counts and the existing delayed Photos warning. Cancellation and crashes must never move an untapped item or leave a partial destination file. Preserve each source's move semantics and Photos system prompts. Test new and existing destinations in viewer and grid, Photos and folders.
 
+## Split Videos
+
+In an album or linked folder, open **… → Tools → Split Videos…**. The sheet lists videos strictly longer than the saved maximum. Segment length is a target in seconds. Cuts follow nearby keyframes. One to four workers can export chunks at once. Check the count, sizes, durations and cached chunks before confirming. Cloud-only sizes may be unknown.
+
+Keep verified chunks and a manifest after failure or cancellation. Resume only when the source, settings, planned ranges and verified bytes match. Check each chunk’s size, readable media tracks, format and duration. Verify continuous coverage and all destination copies before retiring the original. A changed source or incomplete batch must keep the original.
+
+- Write numbered MOV files beside the source without overwriting existing files. Preserve dates, refresh the folder index and use Gallery’s Recycle Bin. Keep the parent bookmark active for a linked child.
+- In Photos, add all chunks to the same album, preserve creation date, location and favorite status, and check membership and bytes. Deleting the original moves it to Recently Deleted across the library. Explain this before starting.
+
+Run `python3 tests/check_split_videos.py` with ffmpeg and the macOS SDK. Check PhotoKit permission changes, system deletion prompts and spatial video playback separately on a device with generated media.
+
 ## Folders and Photos deletion
 
 Albums shows linked folders, Pre-Cooked Scenes and Photos albums together. Use `folder.fill` and `photo.on.rectangle.angled` on album cards, Move and Copy destinations, and bin items. Add Folders picks one folder. Link it immediately if it has no visible subfolders. Otherwise offer its immediate visible subfolders and an optional parent in one batch. Skip duplicates, hidden folders, packages and symlinks. Each child keeps the picked parent’s bookmark and its own relative name. Keep Import .sharpscene, Create Subfolder, Relink and Unlink available without Photos access. Mark unavailable folders and keep every file when unlinking.
@@ -103,6 +114,7 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 
 | Start or event | Required result |
 | --- | --- |
+| Album or folder → Split Videos → cancel or fail → retry | Keep the original and verified cache. Reuse matching chunks, verify every output, then bin the original and clear its cache. Check direct and parent-linked folders, collisions, and Photos membership. |
 | Pick parent → link selected children → reopen → lose access → relink → remove album | Keep the album ID and date added. Skip hidden files, packages and symlinks. Unlinking leaves files intact. Run `python3 tests/check_filesystem_albums.py`. |
 | Link parent, child and alias → browse Photos → move or recycle → reopen | Keep two albums and one Photos item per file. Check all cached paths before rescanning with `python3 tests/check_filesystem_albums.py`. |
 | Copy or move a file → collision or failed write | Keep both names on collision. Keep the source on failure. Only retire an unchanged source after the destination commits. The host check covers folder operations and destination policy. Verify real Photos writes separately. |
