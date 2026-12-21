@@ -1,7 +1,7 @@
 #if os(visionOS) || os(macOS)
 import Foundation
 
-nonisolated enum GalleryFilesystemMediaKind: String, Codable, Sendable {
+nonisolated enum GalleryFilesystemMediaKind: String, Codable, Equatable, Sendable {
     case photo
     case video
     case sharpScene
@@ -19,7 +19,31 @@ nonisolated struct GalleryFilesystemAlbum: Identifiable, Codable, Hashable, Send
     static let preCookedID = UUID(uuidString: "6E2D4F76-5D28-4F9C-8D66-A7487CC7EE13")!
 }
 
-nonisolated struct GalleryFilesystemMediaRecord: Identifiable, Sendable {
+/// Captured while the picker or scan owns the security scope. Indexed reads
+/// must not reopen each file just to assemble the Photos grid.
+nonisolated struct GalleryFileIdentity: Codable, Equatable, Sendable {
+    let path: String
+    let resourceID: Data?
+
+    init(path: String, values: URLResourceValues?) {
+        self.path = path
+        if let identifier = values?.fileResourceIdentifier {
+            // Foundation normally supplies NSData. Other file providers can
+            // return a different secure-coding object.
+            resourceID = (identifier as? Data) ??
+                (try? NSKeyedArchiver.archivedData(withRootObject: identifier, requiringSecureCoding: true))
+        } else {
+            resourceID = nil
+        }
+    }
+
+    init(_ url: URL) {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        self.init(path: canonical.path, values: try? canonical.resourceValues(forKeys: [.fileResourceIdentifierKey]))
+    }
+}
+
+nonisolated struct GalleryFilesystemMediaRecord: Identifiable, Codable, Equatable, Sendable {
     /// Stable within the album and namespaced so it cannot collide with Photos IDs.
     var id: String
     var albumID: UUID
@@ -34,6 +58,7 @@ nonisolated struct GalleryFilesystemMediaRecord: Identifiable, Sendable {
     var duration: TimeInterval?
     var albumBookmarkData: Data?
     var relativePath: String
+    var fileIdentity: GalleryFileIdentity?
 
     func lease() throws -> GalleryFilesystemLease {
         try GalleryFilesystemLease(record: self)
@@ -75,10 +100,11 @@ nonisolated final class GalleryFilesystemLease: Sendable {
 }
 
 nonisolated enum GalleryFilesystemError: LocalizedError {
-    case sourceChanged, missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
+    case alreadyLinked, sourceChanged, missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
 
     var errorDescription: String? {
         switch self {
+        case .alreadyLinked: "This folder is already linked. Choose another folder."
         case .sourceChanged: "The copy was saved. The original changed or could not be deleted from Photos."
         case .missingAlbum: "This folder album is no longer available."
         case .unavailableAlbum: "The folder is unavailable. Relink it to continue."

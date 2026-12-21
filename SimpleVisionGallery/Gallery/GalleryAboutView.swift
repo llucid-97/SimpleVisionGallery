@@ -34,16 +34,16 @@ struct GalleryAboutView: View {
                         Text("Yes. Open more viewers or use Side by Side in a slideshow. Each viewer keeps the order it was opened with. Swipe left or right to browse.")
                     }
                     DisclosureGroup("What are Photos and Unfiled?") {
-                        Text("Photos contains your photos and videos, except items in Recycle Bin. Unfiled contains media that is not in a regular Photos album. These are virtual views; Gallery does not create extra albums for them.")
+                        Text("Photos brings together your Photos library, linked folders and pre-cooked scenes. It excludes items in Recycle Bin. Unfiled contains media that is not in a regular Photos album. These are virtual views; Gallery does not create extra albums for them.")
                     }
                     DisclosureGroup("Does moving or removing an item delete it?") {
                         Text("Moving between Photos albums changes album membership. Moving to a folder saves a copy before asking Photos to delete the original. Choose Copy to keep both.")
                     }
                     DisclosureGroup("How do I use folders?") {
-                        Text("Choose Folders, then Add Folder. Unlinking a folder keeps its files. You can also manage Pre-Cooked Scenes in Files.")
+                        Text("Choose Albums, then Add Folders. Unlinking a folder keeps its files. You can also manage Pre-Cooked Scenes in Files.")
                     }
                     DisclosureGroup("How does Recycle Bin work?") {
-                        Text("The bin button moves items into a Photos album named Recycle Bin. They stay in your Photos library until you permanently delete them from the bin. Apple Photos asks before permanent deletion; batches use one request.")
+                        Text("Recycle Bin shows deleted Photos items and folder files together. Restore returns a file to its original folder and keeps both copies if the name is taken. Relink an unavailable folder before restoring.")
                     }
                     DisclosureGroup("Are spatial scenes saved permanently?") {
                         Text("Generated scenes stay in a shared, limited memory cache. Gallery prepares nearby items while you browse. You can change how many it keeps ahead and behind in Settings.")
@@ -93,10 +93,10 @@ struct GalleryPrivacyView: View {
             Section("Your Photos Library") {
                 Text("Gallery uses Apple PhotoKit to show the photos, videos, and albums you allow it to access. Read and write access lets you create, rename, and organize albums and move items to Recycle Bin. You can change access in visionOS Settings.")
                 Text("Spatial scenes are generated on your device and kept in a limited memory cache. Gallery does not save permanent converted copies to Photos.")
-                Text("Recycle Bin is an ordinary Photos album. Permanent deletion is available inside the bin. Photos may keep deleted items in Recently Deleted. Album changes and deletions may sync through iCloud Photos if you use it.")
+                Text("Deleted Photos items stay in a Photos album named Recycle Bin. Permanent deletion is available inside the bin. Photos may keep deleted items in Recently Deleted. Album changes and deletions may sync through iCloud Photos if you use it.")
             }
             Section("Folders") {
-                Text("Gallery uses the folders you link. Shared files wait in the app’s inbox until you choose where to save them. Files in the app’s Documents folder are also visible in Files. Back them up before deleting the app.")
+                Text("Gallery uses the folders you link. Shared files wait in the app’s inbox until you choose where to save them. Files in the app’s Documents folder are also visible in Files. Deleted folder files stay in RecycleBin in Files until you restore or permanently delete them. Back up app files before deleting the app.")
             }
             Section("Collection and Sharing") {
                 Text("Gallery does not send your photos, videos, or preferences to the app developer. It has no accounts, advertising, analytics, tracking, or developer-run network service.")

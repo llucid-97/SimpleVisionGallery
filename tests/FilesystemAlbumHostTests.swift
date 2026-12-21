@@ -22,8 +22,111 @@ import Foundation
         let store = GalleryFilesystemAlbumService(root: root)
         let initial = try await store.albums()
         precondition(initial.count == 1 && initial[0].isBuiltInPreCooked && initial[0].isAvailable)
-        let a = try await store.addFolder(source)
-        let b = try await store.addFolder(target)
+        let bulk = try await store.addFolders([source, target, source])
+        let afterBulkImport = try await store.albums()
+        precondition(bulk.count == 2 && afterBulkImport.count == 3,
+                     "Bulk folder imports should add distinct folders and deduplicate repeated selections")
+        let a = bulk.first { $0.name == source.lastPathComponent }!
+        let b = bulk.first { $0.name == target.lastPathComponent }!
+        let duplicates = try await store.addFolders([source, target])
+        precondition(duplicates.isEmpty && bulk.allSatisfy { $0.bookmarkData != nil })
+
+        // Parent and child links remain separate albums, while aliases of the
+        // same root are rejected and media visible through both roots is shown
+        // once in Photos. Changes through either album clear every overlapping
+        // in-memory and persisted index.
+        let overlapParent = root.appendingPathComponent("Overlap Parent", isDirectory: true)
+        let overlapChild = overlapParent.appendingPathComponent("Nested", isDirectory: true)
+        let overlapDestination = root.appendingPathComponent("Overlap Destination", isDirectory: true)
+        try files.createDirectory(at: overlapChild, withIntermediateDirectories: true)
+        try files.createDirectory(at: overlapDestination, withIntermediateDirectories: true)
+        for (url, bytes) in [
+            (overlapChild.appendingPathComponent("common.jpg"), "shared photo"),
+            (overlapChild.appendingPathComponent("remove.mov"), "shared video"),
+            (overlapParent.appendingPathComponent("parent-only.png"), "parent photo")
+        ] {
+            try Data(bytes.utf8).write(to: url)
+        }
+        let overlapAlias = root.appendingPathComponent("Overlap Alias", isDirectory: true)
+        try files.createSymbolicLink(at: overlapAlias, withDestinationURL: overlapParent)
+        let overlapAlbums = try await store.addFolders([overlapParent, overlapChild, overlapAlias, overlapParent])
+        precondition(overlapAlbums.count == 2, "Nested albums must remain distinct while exact and symlink aliases deduplicate")
+        let overlapParentAlbum = overlapAlbums.first { $0.lastKnownPathHint == overlapParent.path }!
+        let overlapChildAlbum = overlapAlbums.first { $0.lastKnownPathHint == overlapChild.path }!
+        let exactAliasImport = try await store.addFolders([overlapParent, overlapAlias])
+        precondition(exactAliasImport.isEmpty, "Reimporting the same canonical folder should be deduplicated")
+        let overlapParentRecords = try await store.records(in: overlapParentAlbum.id)
+        let overlapChildRecords = try await store.records(in: overlapChildAlbum.id)
+        precondition(overlapParentRecords.count == 3 && overlapChildRecords.count == 2,
+                     "The parent and child album should each retain their own complete index")
+        let unifiedOverlap = GalleryUnifiedOrder.uniqueFiles([overlapParentRecords, overlapChildRecords])
+        precondition(unifiedOverlap.count == 3, "Unified Photos should show each physical file once across nested folders")
+        let commonParent = overlapParentRecords.first { $0.filename == "common.jpg" }!
+        let commonChild = overlapChildRecords.first { $0.filename == "common.jpg" }!
+        let commonIdentity = GalleryFileIdentity(commonParent.fileURL)
+        precondition(commonIdentity == GalleryFileIdentity(commonChild.fileURL), "Nested records should identify the same underlying file")
+        precondition(unifiedOverlap.first { GalleryFileIdentity($0.fileURL) == commonIdentity }?.albumID == overlapChildAlbum.id,
+                     "Overlapping files should prefer the most-specific linked folder")
+        let reversed = GalleryUnifiedOrder.uniqueFiles([overlapChildRecords, overlapParentRecords])
+        precondition(Set(reversed.map(\.id)) == Set(unifiedOverlap.map(\.id)))
+        var withoutResourceID = commonParent
+        withoutResourceID.fileIdentity = GalleryFileIdentity(path: commonIdentity.path, values: nil)
+        precondition(GalleryUnifiedOrder.uniqueFiles([[withoutResourceID], [commonChild]]) == [commonChild])
+        let destinationAlbum = try await store.addFolders([overlapDestination]).first!
+        _ = try await store.copy(commonChild, to: destinationAlbum.id, move: true)
+        for album in [overlapParentAlbum, overlapChildAlbum] {
+            let records = await store.cachedRecords(in: album.id)
+            precondition(!records.contains { $0.filename == "common.jpg" },
+                         "Moving a file must immediately clear every overlapping memory index")
+        }
+        let afterOverlappingMove = GalleryFilesystemAlbumService(root: root)
+        for album in [overlapParentAlbum, overlapChildAlbum] {
+            let records = await afterOverlappingMove.cachedRecords(in: album.id)
+            precondition(!records.contains { $0.filename == "common.jpg" },
+                         "Moving a file must clear every overlapping persistent index")
+        }
+        let deleteFromParent = overlapParentRecords.first { $0.filename == "remove.mov" }!
+        _ = try await store.moveToRecycleBin(deleteFromParent)
+        for album in [overlapParentAlbum, overlapChildAlbum] {
+            let records = await store.cachedRecords(in: album.id)
+            precondition(!records.contains { $0.filename == "remove.mov" },
+                         "Recycle Bin deletion must immediately clear every overlapping memory index")
+        }
+        let afterOverlappingDelete = GalleryFilesystemAlbumService(root: root)
+        for album in [overlapParentAlbum, overlapChildAlbum] {
+            let records = await afterOverlappingDelete.cachedRecords(in: album.id)
+            precondition(!records.contains { $0.filename == "remove.mov" },
+                         "Recycle Bin deletion must clear every overlapping persistent index")
+        }
+        let deletedOverlap = try await afterOverlappingDelete.binRecords().first { $0.filename == "remove.mov" }!
+        try await afterOverlappingDelete.restore(deletedOverlap)
+        let restoredParentIndex = try await afterOverlappingDelete.records(in: overlapParentAlbum.id)
+        let restoredChildIndex = try await afterOverlappingDelete.records(in: overlapChildAlbum.id)
+        precondition(restoredParentIndex.contains { $0.filename == "remove.mov" } &&
+                     restoredChildIndex.contains { $0.filename == "remove.mov" },
+                     "Restoring a nested item should refresh every overlapping folder index")
+        precondition(GalleryUnifiedOrder.uniqueFiles([restoredParentIndex, restoredChildIndex]).count == 2,
+                     "Unified Photos should still deduplicate the restored overlapping file")
+
+        // Exercise different canonical paths with the same resource ID.
+        let sharedSceneURL = overlapChild.appendingPathComponent("scene.sharpscene")
+        let secondLink = overlapParent.appendingPathComponent("second.sharpscene")
+        try Data("shared scene".utf8).write(to: sharedSceneURL)
+        try files.linkItem(at: sharedSceneURL, to: secondLink)
+        let parentScenes = try await store.records(in: overlapParentAlbum.id).filter { $0.filename.hasSuffix(".sharpscene") }
+        let childScenes = try await store.records(in: overlapChildAlbum.id).filter { $0.filename.hasSuffix(".sharpscene") }
+        precondition(parentScenes.count == 2 && childScenes.count == 1)
+        precondition(GalleryUnifiedOrder.uniqueFiles([parentScenes, childScenes]).count == 1)
+        // Retire through a fresh service before it loads either index.
+        let coldStore = GalleryFilesystemAlbumService(root: root)
+        _ = try await coldStore.copy(childScenes[0], to: destinationAlbum.id, move: true)
+        let coldRestart = GalleryFilesystemAlbumService(root: root)
+        for album in [overlapParentAlbum, overlapChildAlbum] {
+            let cached = await coldRestart.cachedRecords(in: album.id)
+            precondition(!cached.contains { $0.filename == "scene.sharpscene" })
+            precondition(cached.contains { $0.filename == "second.sharpscene" } == (album.id == overlapParentAlbum.id))
+        }
+
         let nested = try await store.createSubfolder(named: "Created by Gallery", in: a.id)
         precondition(nested.deletingLastPathComponent().standardizedFileURL == source.standardizedFileURL)
         precondition(files.fileExists(atPath: nested.path))
@@ -40,12 +143,45 @@ import Foundation
         let items = try await store.records(in: a.id)
         precondition(items.count == supported.count && Set(items.map(\.filename)) == Set(supported), "Indexed files \(items.map(\.relativePath))")
         precondition(items.filter { $0.mediaKind == .video }.count == 3)
+        let indexURL = root.appendingPathComponent("FilesystemAlbumIndexes/\(a.id.uuidString).json")
+        let indexJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as! [[String: Any]]
+        precondition(indexJSON.allSatisfy { $0["albumBookmarkData"] == nil || $0["albumBookmarkData"] is NSNull },
+                     "Persistent index duplicated security-scoped bookmarks per media item")
+        // Non-contiguous PhotoKit indexes and folder offsets must survive a
+        // mixed sort and a subsequent removal without retargeting either store.
+        let order = GalleryUnifiedOrder.sorted(photos: [7, 2], folders: ["B", "D"],
+            photoKey: { $0 == 7 ? "C" : "A" }, precedes: <)
+        precondition(order == [2, ~0, 7, ~1])
+        let (remainingFiles, remapped) = GalleryUnifiedOrder.removing([items[0].id],
+            from: Array(items.prefix(2)), order: order)
+        precondition(remapped == [2, 7, ~0] && remainingFiles.first?.id == items[1].id)
+        let reverse = GalleryUnifiedOrder.sorted(photos: [7, 2], folders: [5, 9],
+            photoKey: { $0 }, precedes: >)
+        precondition(reverse == [~1, 7, ~0, 2])
         let scene = items.first { $0.mediaKind == .sharpScene }!
         let reopened = GalleryFilesystemAlbumService(root: root)
+        let diskCache = await reopened.cachedRecords(in: a.id)
+        precondition(Set(diskCache.map(\.id)) == Set(items.map(\.id)), "Persistent folder metadata index was not reused")
         let restored = try await reopened.albums()
         precondition(restored.contains { $0.id == a.id && $0.bookmarkData != nil && $0.isAvailable })
         let reindexed = try await reopened.records(in: a.id)
         precondition(Set(reindexed.map(\.id)) == Set(items.map(\.id)))
+        let addedFile = source.appendingPathComponent("nested/after-index.png")
+        try Data("incremental addition".utf8).write(to: addedFile)
+        let reconciled = try await reopened.records(in: a.id)
+        precondition(reconciled.contains { $0.relativePath == "nested/after-index.png" },
+                     "Folder index did not reconcile an added file")
+        let updatedDiskCache = await reopened.cachedRecords(in: a.id)
+        precondition(updatedDiskCache.contains { $0.relativePath == "nested/after-index.png" },
+                     "Reconciled folder index was not persisted")
+        try Data("replacement with a different length".utf8).write(to: addedFile, options: .atomic)
+        let changedIndex = try await reopened.records(in: a.id)
+        precondition(changedIndex.first { $0.filename == "after-index.png" }?.fileSize == 35)
+        try files.removeItem(at: addedFile)
+        let pruned = try await reopened.records(in: a.id)
+        precondition(Set(pruned.map(\.id)) == Set(items.map(\.id)))
+        let orderedAlbums = ["Trip 10", "Archive", "Trip 2"].sorted(by: GalleryUnifiedOrder.albumPrecedes)
+        precondition(orderedAlbums == ["Archive", "Trip 2", "Trip 10"])
         typealias Policy = GalleryFilesystemTransferPolicy
         let stores: [Policy.Store] = [.photos, .filesystem]
         for from in stores {
@@ -55,11 +191,38 @@ import Foundation
                 precondition(Policy.allows(.sharpScene, from: from, to: to) == (from == .filesystem && to == .filesystem))
             }
         }
+        let cachedPreview = items.first { $0.mediaKind == .photo }!
+        let previewKey = GalleryFilesystemThumbnailDiskStore.key(for: cachedPreview)
+        let previewBytes = Data("generated preview cache payload".utf8)
+        GalleryFilesystemThumbnailDiskStore.store(previewBytes, key: previewKey, root: root)
+        precondition(GalleryFilesystemThumbnailDiskStore.load(key: previewKey, root: root) == previewBytes,
+                     "Folder preview disk cache missed a saved entry")
+        var replacedPreview = cachedPreview
+        replacedPreview.fileSize += 1
+        precondition(GalleryFilesystemThumbnailDiskStore.key(for: replacedPreview) != previewKey,
+                     "Changing file size did not invalidate its preview identity")
+        replacedPreview = cachedPreview
+        replacedPreview.modificationDate.addTimeInterval(1)
+        precondition(GalleryFilesystemThumbnailDiskStore.key(for: replacedPreview) != previewKey,
+                     "Changing file modification time did not invalidate its preview identity")
+        replacedPreview = cachedPreview
+        replacedPreview.relativePath = "RecycleBin/\(UUID().uuidString)/\(cachedPreview.filename)"
+        replacedPreview.fileURL = root.appendingPathComponent(replacedPreview.relativePath)
+        precondition(GalleryFilesystemThumbnailDiskStore.key(for: replacedPreview) != previewKey,
+                     "A recycle-bin preview reused the source folder cache identity")
+        GalleryFilesystemThumbnailDiskStore.invalidate(albumID: cachedPreview.albumID, root: root)
+        precondition(GalleryFilesystemThumbnailDiskStore.load(key: previewKey, root: root) == nil,
+                     "Removing an album did not invalidate its disk previews")
         let first = try await reopened.copy(scene, to: b.id, move: false)
         let bytes = try Data(contentsOf: scene.fileURL)
         let second = try await reopened.copy(scene, to: b.id, move: true)
         let copies = try [first, second].map { try Data(contentsOf: $0) }
         precondition(first != second && copies == [bytes, bytes] && !files.fileExists(atPath: scene.fileURL.path))
+        let cacheAfterMove = await reopened.cachedRecords(in: a.id)
+        precondition(!cacheAfterMove.contains { $0.id == scene.id }, "A moved source remained in the folder cache")
+        let afterMove = await reopened.cachedRecords(in: a.id)
+        precondition(!afterMove.contains { $0.id == scene.id },
+                     "A moved source remained in the in-memory folder cache")
         let imported = try await reopened.importScene(first)
         precondition(imported.deletingLastPathComponent().lastPathComponent == "PreCookedScenes")
         let stale = items.first { $0.mediaKind == .photo }!
@@ -76,21 +239,65 @@ import Foundation
             preconditionFailure("A missing destination succeeded")
         } catch { }
         precondition(files.fileExists(atPath: stale.fileURL.path))
+        let binCandidate = try await reopened.records(in: a.id).first { $0.filename == "1.JPG" }!
+        let originalBytes = try Data(contentsOf: binCandidate.fileURL)
+        try await reopened.delete(binCandidate)
+        let restarted = GalleryFilesystemAlbumService(root: root)
+        let binned = try await restarted.binRecords().first { $0.filename == binCandidate.filename }!
+        let protectedBytes = try Data(contentsOf: binned.fileURL)
+        precondition(protectedBytes == originalBytes && binned.fileURL.path.contains("/RecycleBin/"))
+        precondition(!files.fileExists(atPath: binCandidate.fileURL.path))
+        var folderBin = try await reopened.binRecords()
+        precondition(folderBin.contains { $0.id == binned.id })
+        try Data("new file at original path".utf8).write(to: binCandidate.fileURL)
+        try await reopened.restore(binned)
+        let collisionRestore = source.appendingPathComponent("nested/1 (2).JPG")
+        precondition(files.fileExists(atPath: collisionRestore.path), "Restore should preserve both colliding files")
+        let permanentCandidate = try await reopened.records(in: a.id).first { $0.filename == "2.jpeg" }!
+        let permanentlyBinned = try await reopened.moveToRecycleBin(permanentCandidate)
+        let unrelated = permanentlyBinned.fileURL.deletingLastPathComponent().appendingPathComponent("notes.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        try await reopened.deletePermanently(permanentlyBinned)
+        precondition(files.fileExists(atPath: unrelated.path))
+        folderBin = try await reopened.binRecords()
+        precondition(!folderBin.contains { $0.id == permanentlyBinned.id })
+        let unavailableCandidate = try await reopened.records(in: a.id).first { $0.filename == "3.png" }!
+        let unavailableBinned = try await reopened.moveToRecycleBin(unavailableCandidate)
         try files.removeItem(at: source)
+        do {
+            try await reopened.restore(unavailableBinned)
+            preconditionFailure("Restore into an unavailable folder succeeded")
+        } catch { }
+        folderBin = try await reopened.binRecords()
+        precondition(folderBin.contains { $0.id == unavailableBinned.id })
+        try await reopened.emptyFolderRecycleBin()
+        folderBin = try await reopened.binRecords()
+        precondition(folderBin.isEmpty)
         let offline = try await reopened.albums()
         precondition(offline.contains { $0.id == a.id && !$0.isAvailable })
         let replacement = root.appendingPathComponent("Replacement", isDirectory: true)
         try files.createDirectory(at: replacement, withIntermediateDirectories: true)
         try await reopened.relink(a.id, to: replacement)
+        let relinkedCache = await reopened.cachedRecords(in: a.id)
+        precondition(relinkedCache.isEmpty)
         let online = try await GalleryFilesystemAlbumService(root: root).albums()
         precondition(online.contains { $0.id == a.id && $0.isAvailable && $0.dateAdded == a.dateAdded })
         do {
             try await reopened.delete(stale)
             preconditionFailure("An old record survived relinking")
         } catch { }
+        let sceneCopy = try await reopened.records(in: b.id).first { $0.fileURL.lastPathComponent == second.lastPathComponent }!
+        let deletedScene = try await reopened.moveToRecycleBin(sceneCopy)
         try await reopened.removeAlbum(b.id)
+        do {
+            try await reopened.restore(deletedScene)
+            preconditionFailure("An unlinked folder was restored")
+        } catch GalleryFilesystemError.missingAlbum { }
+        let unlinkedBytes = try Data(contentsOf: deletedScene.fileURL)
+        precondition(unlinkedBytes == bytes)
+        try await reopened.deletePermanently(deletedScene)
         let remaining = try await reopened.albums()
         precondition(!remaining.contains { $0.id == b.id } && files.fileExists(atPath: first.path))
-        print("PASS: filesystem indexing, bookmarks, relink, transfer policy, collision handling and unlink")
+        print("PASS: bulk bookmarks, mixed ordering, persistent indexes, thumbnails, transfers, restore and purge")
     }
 }

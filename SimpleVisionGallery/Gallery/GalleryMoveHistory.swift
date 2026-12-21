@@ -9,7 +9,7 @@ final class GalleryMoveHistory {
     static let limit = 3
     private static let defaultsKey = "gallery.recentMoveDestinations.v2"
     private static let legacyKey = "gallery.recentMoveDestinationIDs.v1"
-    private static let photosPrefix = "photos:"
+    private static let albumPrefix = "album:"
 
     private let defaults: UserDefaults
     private var destinations: [String]
@@ -17,15 +17,21 @@ final class GalleryMoveHistory {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let saved = defaults.stringArray(forKey: Self.defaultsKey) {
-            destinations = Array(saved.filter { $0.hasPrefix(Self.photosPrefix) }.prefix(Self.limit))
+            // Version 2 used a Photos-only prefix. Keep those entries and
+            // normalize them into the shared album destination namespace.
+            destinations = Array(saved.compactMap { value in
+                if value.hasPrefix(Self.albumPrefix) { return value }
+                if value.hasPrefix("photos:") { return Self.albumPrefix + String(value.dropFirst("photos:".count)) }
+                return nil
+            }.prefix(Self.limit))
         } else {
             destinations = Array((defaults.stringArray(forKey: Self.legacyKey) ?? [])
-                .prefix(Self.limit).map { Self.photosPrefix + $0 })
+                .prefix(Self.limit).map { Self.albumPrefix + $0 })
         }
     }
 
     func recordSuccessfulMove(to albumID: String) {
-        record(Self.photosPrefix + albumID, id: albumID)
+        record(Self.albumPrefix + albumID, id: albumID)
     }
 
     private func record(_ destination: String, id: String) {
@@ -41,8 +47,8 @@ final class GalleryMoveHistory {
         var seen = Set<String>()
         let byID = Dictionary(albums.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return destinations.compactMap { destination in
-            guard destination.hasPrefix(Self.photosPrefix) else { return nil }
-            let id = String(destination.dropFirst(Self.photosPrefix.count))
+            guard destination.hasPrefix(Self.albumPrefix) else { return nil }
+            let id = String(destination.dropFirst(Self.albumPrefix.count))
             guard id != albumID, seen.insert(id).inserted,
                   let album = byID[id], !GalleryRecycleBin.isRecycleBin(album),
                   album.filesystemAlbum?.isAvailable == true || album.collection?.canPerform(.addContent) == true

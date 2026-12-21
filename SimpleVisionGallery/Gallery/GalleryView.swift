@@ -65,7 +65,6 @@ struct GalleryView: View {
     @State private var filesystemAlbumForSubfolder: GalleryAlbum?
     @State private var filesystemSubfolderName = ""
     @State private var filesystemAlbumToUnlink: GalleryAlbum?
-    @State private var filesystemDeletionReview: [GalleryFilesystemMediaRecord]?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("gallery.thumbnailSize.v1") private var thumbnailSize = GalleryMediaGridLayout.defaultThumbnailSize
     #if os(visionOS)
@@ -119,7 +118,7 @@ struct GalleryView: View {
         } message: {
             Text("This removes the gallery link from SimpleVisionGallery. Files in the folder will stay on disk.")
         }
-        .fileImporter(isPresented: $isChoosingFilesystemFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+        .fileImporter(isPresented: $isChoosingFilesystemFolder, allowedContentTypes: [.folder], allowsMultipleSelection: true) { result in
             handleFilesystemFolderImport(result)
         }
         .fileImporter(isPresented: $isImportingSharpScene, allowedContentTypes: [.sharpScene], allowsMultipleSelection: false) { result in
@@ -140,27 +139,15 @@ struct GalleryView: View {
         }
         .alert(item: $deletionReview) { review in
             Alert(
-                title: Text("Delete \(review.totalCount) item\(review.totalCount == 1 ? "" : "s")?"),
-                message: Text("Photos will ask to delete the selected items. They may move to Recently Deleted, depending on your Photos settings."),
-                primaryButton: .destructive(Text("Continue to Photos")) {
+                title: Text("Delete \(review.totalCount) item\(review.totalCount == 1 ? "" : "s") permanently?"),
+                message: Text(review.files.isEmpty ? "Photos will ask for confirmation. Deleted items may remain in Recently Deleted." : (review.candidates.isEmpty ? "These files cannot be restored after deletion." : "Photos will ask for confirmation. If you approve, the selected folder files will also be erased permanently.")),
+                primaryButton: .destructive(Text("Delete Permanently")) {
                     Task {
                         await manager.deleteSelectionFromLibrary(review: review)
                     }
                 },
                 secondaryButton: .cancel()
             )
-        }
-        .alert("Move selected files to Trash?", isPresented: Binding(
-            get: { filesystemDeletionReview != nil }, set: { if !$0 { filesystemDeletionReview = nil } }
-        )) {
-            Button("Cancel", role: .cancel) { filesystemDeletionReview = nil }
-            Button("Move to Trash", role: .destructive) {
-                let records = filesystemDeletionReview ?? []
-                filesystemDeletionReview = nil
-                Task { do { try await manager.deleteFilesystemItems(records) } catch { manager.errorMessage = error.localizedDescription } }
-            }
-        } message: {
-            Text("\(filesystemDeletionReview?.count ?? 0) selected. Files are deleted permanently if Trash is unavailable.")
         }
         .sensoryFeedback(.selection, trigger: manager.selectionFeedbackSignal)
         .sensoryFeedback(.success, trigger: manager.successFeedbackSignal)
@@ -180,13 +167,9 @@ struct GalleryView: View {
                 Task {
                     let previous = manager.authorizationStatus
                     await manager.refreshPhotoAuthorization()
-                    if previous == manager.authorizationStatus || !manager.hasPhotoAccess { await manager.loadAlbums() }
+                    if previous == manager.authorizationStatus { await manager.loadAlbums() }
                 }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            guard let album = manager.selectedAlbum, album.filesystemAlbum != nil else { return }
-            Task { await manager.refreshFilesystemAlbum(album) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
             sharing.tearDown()
@@ -213,11 +196,7 @@ struct GalleryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if manager.hasPhotoAccess || manager.selectedAlbum?.filesystemAlbum != nil {
-            GalleryCinemaDesign(context: designContext, photosUseOrnaments: usesLibraryOrnaments)
-        } else {
-            classicContent
-        }
+        GalleryCinemaDesign(context: designContext, photosUseOrnaments: usesLibraryOrnaments)
     }
 
     private var usesLibraryOrnaments: Bool {
@@ -246,7 +225,7 @@ struct GalleryView: View {
             HStack(spacing: 12) {
                 GalleryDesignSearchField(query: $albumSearch).frame(width: 300)
                 albumSortMenu.labelStyle(.titleAndIcon)
-                if manager.librarySection != .folders {
+                if manager.librarySection == .albums || manager.librarySection == .unfiled {
                     albumSelectionButton.labelStyle(.titleAndIcon)
                     if isSelectingAlbums { albumVisibilityAction }
                     mediaFilterMenu
@@ -266,6 +245,10 @@ struct GalleryView: View {
             cover: { AnyView(GalleryAlbumCover(album: $0, manager: manager)) },
             openAlbum: { album in
                 if isSelectingAlbums && album.collection != nil { toggleAlbumSelection(album.id) }
+                else if album.filesystemAlbum?.isAvailable == false {
+                    filesystemAlbumToRelink = album
+                    isRelinkingFilesystemFolder = true
+                }
                 else { Task { await manager.openAlbum(album) } }
             },
             renameAlbum: { albumToRename = $0 },
@@ -328,16 +311,15 @@ struct GalleryView: View {
     }
 
     @ViewBuilder private var filesystemActions: some View {
-        Button("Add Folder…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
+        Button("Add Folders…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
         Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
-        Button("Refresh Filesystem Albums", systemImage: "arrow.clockwise") { Task { await manager.loadAlbums() } }
     }
 
     private func handleFilesystemFolderImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
-            Task { do { try await manager.addFilesystemFolder(url) } catch { filesystemError = error.localizedDescription } }
+            guard !urls.isEmpty else { return }
+            Task { do { try await manager.addFilesystemFolders(urls) } catch { filesystemError = error.localizedDescription } }
         case .failure(let error): filesystemError = error.localizedDescription
         }
     }
@@ -388,14 +370,14 @@ struct GalleryView: View {
                     switch manager.authorizationStatus {
                     case .notDetermined:
                         if manager.selectedAlbum?.filesystemAlbum != nil { albumDetailView }
-                        else { VStack(spacing: 14) { requestAccessView; filesystemActionsPanel } }
+                        else { albumGridView }
                     case .authorized, .limited:
                         mainContent
                     case .denied, .restricted:
                         if manager.selectedAlbum?.filesystemAlbum != nil { albumDetailView }
-                        else { VStack(spacing: 14) { deniedAccessView; filesystemActionsPanel } }
+                        else { albumGridView }
                     @unknown default:
-                        deniedAccessView
+                        albumGridView
                     }
                 }
                 .padding(.horizontal, 14)
@@ -405,47 +387,6 @@ struct GalleryView: View {
         }
         .accessibilityIdentifier("svt-gallery")
         .accessibilityElement(children: .contain)
-    }
-
-    private var filesystemActionsPanel: some View {
-        LensLabSection(title: "Folders", subtitle: nil) {
-            HStack(spacing: 10) {
-                Button("Add Folder…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
-                    .buttonStyle(LensLabSecondaryButtonStyle())
-                Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
-                    .buttonStyle(LensLabSecondaryButtonStyle())
-                Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.loadAlbums() } }
-                    .buttonStyle(LensLabSecondaryButtonStyle())
-            }
-            if !manager.albums.filter({ $0.filesystemAlbum != nil }).isEmpty {
-                ForEach(manager.albums.filter({ $0.filesystemAlbum != nil })) { album in
-                    Button {
-                        if album.filesystemAlbum?.isAvailable == false {
-                            filesystemAlbumToRelink = album
-                            isRelinkingFilesystemFolder = true
-                        } else { Task { await manager.openAlbum(album) } }
-                    } label: {
-                        Label(album.filesystemAlbum?.isAvailable == true ? album.title : "\(album.title) · Unavailable — Relink",
-                              systemImage: album.filesystemAlbum?.isAvailable == true ? "folder" : "exclamationmark.folder")
-                    }
-                    .buttonStyle(LensLabSecondaryButtonStyle())
-                    .contextMenu {
-                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.refreshFilesystemAlbum(album) } }
-                        if album.filesystemAlbum?.isBuiltInPreCooked == false {
-                            Button("Relink Folder…", systemImage: "link") { filesystemAlbumToRelink = album; isRelinkingFilesystemFolder = true }
-                        }
-                        if album.filesystemAlbum?.isBuiltInPreCooked == true {
-                            Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
-                        }
-                        Button("Create Subfolder…", systemImage: "folder.badge.plus") { filesystemAlbumForSubfolder = album }
-                            .disabled(album.filesystemAlbum?.isAvailable != true)
-                        if album.filesystemAlbum?.isBuiltInPreCooked == false {
-                            Button("Unlink Folder…", systemImage: "folder.badge.minus") { filesystemAlbumToUnlink = album }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private var pageHeader: some View {
@@ -501,7 +442,7 @@ struct GalleryView: View {
                 selectAllMenuButton.buttonStyle(LensLabSecondaryButtonStyle())
             }
             #endif
-            if manager.selectedCount > 0 {
+            if manager.selectedCount > 0, !manager.isRecycleBin(album: album) {
                 moveSelectionButton.labelStyle(.iconOnly).galleryHoverLabel("Move")
             }
             if !compact || !isMediaSelectionActive {
@@ -565,11 +506,18 @@ struct GalleryView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(manager.selectedAlbum?.title ?? "Simple Vision Gallery")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(LensLabTheme.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if let album = manager.selectedAlbum {
+                    Label(album.title, systemImage: album.sourceSymbol)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(LensLabTheme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text("Simple Vision Gallery")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(LensLabTheme.ink)
+                        .lineLimit(1)
+                }
 
                 Text(toolbarSubtitle)
                     .font(.caption)
@@ -596,7 +544,7 @@ struct GalleryView: View {
                     .accessibilityIdentifier("gallery-empty-recycle-bin")
                     .disabled(!manager.canEmptyRecycleBin || manager.isPerformingOperation)
                 }
-                if manager.hasPhotoAccess && !compact {
+                if (manager.hasPhotoAccess || manager.selectedAlbum?.filesystemAlbum != nil) && !compact {
                     if manager.selectedAlbum != nil {
                         sortMenu
                         thumbnailSizeButton
@@ -606,7 +554,7 @@ struct GalleryView: View {
                         if manager.selectedCount > 0 {
                             moveSelectionButton
                         }
-                    } else if manager.librarySection != .folders {
+                    } else if manager.librarySection == .albums || manager.librarySection == .unfiled {
                         albumSelectionButton
                         if isSelectingAlbums {
                             albumVisibilityAction
@@ -808,8 +756,8 @@ struct GalleryView: View {
 
     private func overflowMenu(compact: Bool) -> some View {
         Menu {
-            if manager.hasPhotoAccess || manager.selectedAlbum?.filesystemAlbum != nil {
-                if manager.selectedAlbum == nil && manager.librarySection != .folders { visibilityMenu }
+            if manager.hasPhotoAccess {
+                if manager.selectedAlbum == nil && (manager.librarySection == .albums || manager.librarySection == .unfiled) { visibilityMenu }
                 if compact {
                     if manager.selectedAlbum != nil {
                         sortMenu
@@ -818,28 +766,27 @@ struct GalleryView: View {
                         #if os(visionOS)
                             mediaSelectionButton
                         #endif
-                        if manager.selectedCount > 0 { moveSelectionButton }
-                    } else if manager.librarySection != .folders {
+                        if manager.selectedCount > 0, manager.librarySection != .recycleBin { moveSelectionButton }
+                    } else if manager.librarySection == .albums || manager.librarySection == .unfiled {
                         albumSelectionButton
                         if isSelectingAlbums { albumVisibilityAction }
                     }
                     Divider()
                 }
-                if manager.selectedAlbum != nil {
-                    if manager.selectedCount > 0 {
-                        selectionMenuOptions
-                    } else {
-                        selectAllMenuButton
-                    }
-                    Divider()
-                }
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    Task { await manager.loadAlbums() }
-                }
-                .disabled(manager.isLoadingAlbums || manager.isPerformingOperation)
-                filesystemActions
+            }
+            if manager.selectedAlbum != nil {
+                if manager.selectedCount > 0 { selectionMenuOptions } else { selectAllMenuButton }
                 Divider()
             }
+            Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.loadAlbums() } }
+                .disabled(manager.isLoadingAlbums || manager.isPerformingOperation)
+            filesystemActions
+            if !manager.hasPhotoAccess {
+                Button("Choose Photos Access…", systemImage: "photo.badge.checkmark") {
+                    Task { await manager.requestAuthorization() }
+                }
+            }
+            Divider()
             Button("Gallery Settings", systemImage: "gearshape") {
                 showingSettings = true
             }
@@ -857,7 +804,7 @@ struct GalleryView: View {
 
     private var selectionMenuOptions: some View {
         Group {
-            if manager.selectedAlbum?.filesystemAlbum == nil {
+            if !manager.selectedIndexes.contains(where: { manager.mediaItem(at: $0)?.filesystemRecord != nil }) {
                 Button("Share", systemImage: "square.and.arrow.up") {
                     do { sharing.start(assets: try manager.selectedAssets()) }
                     catch { sharing.error = error.localizedDescription }
@@ -870,15 +817,17 @@ struct GalleryView: View {
             selectAllMenuButton
 
             if let album = manager.selectedAlbum {
-                Button(role: .destructive) {
-                    if let items = try? manager.selectedMediaItems(), items.allSatisfy({ $0.filesystemRecord != nil }) {
-                        filesystemDeletionReview = items.compactMap(\.filesystemRecord)
-                    } else {
-                        Task { deletionReview = await manager.recycleSelection() }
+                if manager.isRecycleBin(album: album) {
+                    Button("Restore Selected", systemImage: "arrow.uturn.backward") {
+                        Task { await manager.restoreSelection() }
                     }
+                    .accessibilityIdentifier("gallery-grid-restore")
+                }
+                Button(role: .destructive) {
+                    Task { deletionReview = await manager.recycleSelection() }
                 } label: {
                     Label(
-                        album.filesystemAlbum != nil ? "Move to Trash" : (manager.isRecycleBin(album: album) ? "Delete Permanently" : "Move to Recycle Bin"),
+                        manager.isRecycleBin(album: album) ? "Delete Permanently" : "Move to Recycle Bin",
                         systemImage: "trash"
                     )
                 }
@@ -987,17 +936,16 @@ struct GalleryView: View {
 
     private var albumGridView: some View {
         VStack(spacing: 14) {
-            LensLabSection(title: "Filesystem", subtitle: "Browse folders and imported SHARP scenes from Files.") {
-                HStack(spacing: 10) {
-                    Button("Add Folder…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
-                        .buttonStyle(LensLabSecondaryButtonStyle())
-                    Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
-                        .buttonStyle(LensLabSecondaryButtonStyle())
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await manager.loadAlbums() } }
-                        .buttonStyle(LensLabSecondaryButtonStyle())
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if !manager.hasPhotoAccess {
+                GalleryMessageBanner(message: "Photos access is off. Linked folders remain available below.", tint: LensLabTheme.mutedInk, icon: "folder")
             }
+            HStack(spacing: 10) {
+                Button("Add Folders…", systemImage: "folder.badge.plus") { isChoosingFilesystemFolder = true }
+                    .buttonStyle(LensLabSecondaryButtonStyle())
+                Button("Import .sharpscene…", systemImage: "shippingbox") { isImportingSharpScene = true }
+                    .buttonStyle(LensLabSecondaryButtonStyle())
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             GalleryAlbumSearchField(query: $albumSearch, accessibilityID: "gallery-album-search")
 
             if filteredDisplayedAlbums.isEmpty {
@@ -1021,6 +969,7 @@ struct GalleryView: View {
                             GalleryAlbumCard(
                                 id: album.id,
                                 title: album.title,
+                                sourceSymbol: album.sourceSymbol,
                                 assetCount: album.assetCount,
                                 isSelectionMode: isSelectingAlbums,
                                 isSelected: selectedAlbumIDs.contains(album.id),
@@ -1029,8 +978,11 @@ struct GalleryView: View {
                                     GalleryAlbumCover(album: album, manager: manager)
                                 },
                                 action: {
-                                    if isSelectingAlbums {
+                                    if isSelectingAlbums && album.collection != nil {
                                         toggleAlbumSelection(album.id)
+                                    } else if album.filesystemAlbum?.isAvailable == false {
+                                        filesystemAlbumToRelink = album
+                                        isRelinkingFilesystemFolder = true
                                     } else {
                                         Task {
                                             await manager.openAlbum(album)
@@ -1045,13 +997,13 @@ struct GalleryView: View {
                                         .disabled(manager.isPerformingOperation)
                                         .accessibilityIdentifier("gallery-album-delete")
                                 }
-                                                if manager.isAlbumHidden(album) {
+                                if album.collection != nil && manager.isAlbumHidden(album) {
                                     Button {
                                         manager.unhideAlbums(withIDs: [album.id])
                                     } label: {
                                         Label("Show Album in List", systemImage: "eye")
                                     }
-                                } else {
+                                } else if album.collection != nil {
                                     Button {
                                         manager.hideAlbums(withIDs: [album.id])
                                     } label: {
@@ -1093,7 +1045,6 @@ struct GalleryView: View {
     }
 
     private var displayedAlbums: [GalleryAlbum] {
-        if manager.librarySection == .folders { return manager.visibleAlbums }
         switch albumVisibility {
         case .visible:
             return manager.visibleAlbums
@@ -1109,6 +1060,12 @@ struct GalleryView: View {
                 icon: "eye.slash",
                 title: "No Hidden Albums",
                 message: "Albums you hide appear here, along with empty albums when auto-hide is on."
+            )
+        } else if !manager.hasPhotoAccess {
+            GalleryEmptyCard(
+                icon: "folder",
+                title: "Folders Are Ready",
+                message: "Add folders or choose Photos access to browse your library."
             )
         } else if manager.albums.isEmpty {
             GalleryEmptyCard(
@@ -1197,7 +1154,7 @@ struct GalleryView: View {
                 GalleryAssetGrid(
                     manager: manager,
                     thumbnailSize: CGFloat(thumbnailSize),
-                    showsSourceBadge: false,
+                    showsSourceBadge: manager.librarySection == .photos || manager.librarySection == .recycleBin,
                     onOpen: openMedia
                 )
                 .allowsHitTesting(!(manager.isSortingAssets && manager.sortingMessage != nil) && !manager.isPerformingOperation)
@@ -1310,7 +1267,7 @@ private struct GalleryAssetCell: View {
                     Spacer(minLength: 0)
                     VStack(spacing: 0) {
                         if showsSourceBadge {
-                            Image(systemName: item.filesystemRecord != nil ? "folder.fill" : "photo")
+                            Image(systemName: item.filesystemRecord != nil ? "folder.fill" : "photo.on.rectangle.angled")
                                 .font(.caption.weight(.semibold)).foregroundStyle(.white).frame(width: 24, height: 24)
                                 .background(.black.opacity(0.8), in: Circle()).accessibilityLabel(sourceLabel)
                         }
@@ -1387,14 +1344,13 @@ private struct GalleryAlbumCover: View {
                     }
             }
         }
-        .task(id: "\(album.id)-\(album.assetCount)-\(manager.mediaFilter.rawValue)") {
+        .task(id: "\(album.id)-\(album.assetCount)-\(album.latestModificationDate?.timeIntervalSince1970 ?? 0)-\(manager.mediaFilter.rawValue)") {
             coverAsset = nil
             filesystemCoverRecord = nil
             if let collection = album.collection {
                 coverAsset = manager.coverAsset(for: collection)
             } else if let filesystemAlbum = album.filesystemAlbum, filesystemAlbum.isAvailable {
-                do { filesystemCoverRecord = try await GalleryFilesystemAlbumService.shared.records(in: filesystemAlbum.id, coverOnly: true).first }
-                catch { filesystemCoverRecord = nil }
+                filesystemCoverRecord = manager.folderCover(for: filesystemAlbum.id)
             }
         }
     }
@@ -1403,6 +1359,7 @@ private struct GalleryAlbumCover: View {
 private struct GalleryAlbumCard<Cover: View>: View {
     let id: String
     let title: String
+    let sourceSymbol: String
     let assetCount: Int
     let isSelectionMode: Bool
     let isSelected: Bool
@@ -1450,7 +1407,7 @@ private struct GalleryAlbumCard<Cover: View>: View {
 
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(title)
+                        Label(title, systemImage: sourceSymbol)
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(LensLabTheme.ink)
                             .lineLimit(1)
@@ -1488,7 +1445,7 @@ private struct GalleryAlbumCard<Cover: View>: View {
         .onHover { hovering in
             isHovering = hovering
         }
-        .accessibilityLabel("\(title), \(assetCount) items\(isSelected ? ", selected" : "")")
+        .accessibilityLabel("\(sourceSymbol == "folder.fill" ? "Folder" : "Photos album"), \(title), \(assetCount) items\(isSelected ? ", selected" : "")")
         .accessibilityHint(
             isSelectionMode
                 ? "Pinch to toggle album selection. Pinch and hold for Rename and Hide actions."
@@ -1613,8 +1570,12 @@ struct GalleryMoveSheet: View {
     @State private var newAlbumName = ""
     @State private var albumFilter = ""
     @State private var isCopying = false
-    @State private var hasSharpSceneSelection = false
-    private var hasFilesystemSelection: Bool { manager.selectedAlbum?.filesystemAlbum != nil }
+    private var hasSharpSceneSelection: Bool {
+        manager.selectedIndexes.contains { manager.mediaItem(at: $0)?.isSharpScene == true }
+    }
+    private var hasFilesystemSelection: Bool {
+        manager.selectedIndexes.contains { manager.mediaItem(at: $0)?.filesystemRecord != nil }
+    }
 
     private var recentDestinations: [GalleryAlbum] {
         let recent = GalleryMoveHistory.shared.recentAlbums(from: manager.browsableAlbums, excluding: manager.selectedAlbum?.id)
@@ -1623,16 +1584,19 @@ struct GalleryMoveSheet: View {
 
     private var destinationAlbums: [GalleryAlbum] {
         let recentIDs = Set(recentDestinations.map(\.id))
+        let foldersOnly = hasSharpSceneSelection
         let available = manager.browsableAlbums.filter {
             $0.id != manager.selectedAlbum?.id && !GalleryRecycleBin.isRecycleBin($0)
-                && (!hasSharpSceneSelection || $0.filesystemAlbum != nil)
+                && (!foldersOnly || $0.filesystemAlbum != nil)
                 && ($0.collection?.canPerform(.addContent) == true || $0.filesystemAlbum != nil)
         }
         return GalleryAlbumSearch.filter(available, query: albumFilter).filter { !recentIDs.contains($0.id) }
     }
 
     private func transferSelection(to album: GalleryAlbum?, newName: String? = nil) {
-        guard let items = try? manager.selectedMediaItems(), !items.isEmpty else { return }
+        guard let sourceAlbum = manager.selectedAlbum, !manager.isRecycleBin(album: sourceAlbum),
+              let items = try? manager.selectedMediaItems(), !items.isEmpty,
+              album?.filesystemAlbum != nil || !items.contains(where: \.isSharpScene) else { return }
         let copying = isCopying
         isPresented = false
         if let album, album.filesystemAlbum == nil, !copying, items.allSatisfy({ $0.photosAsset != nil }) {
@@ -1647,8 +1611,8 @@ struct GalleryMoveSheet: View {
                 if let album { target = album }
                 else { target = try await GalleryFilesystemTransfer.createPhotosAlbum(named: newName ?? "") }
                 for item in items {
-                    if copying { try await GalleryFilesystemTransfer.copy(item: item, to: target) }
-                    else { try await GalleryFilesystemTransfer.move(item: item, to: target) }
+                    if copying { try await GalleryFilesystemTransfer.copy(item: item, to: target, sourceAlbum: sourceAlbum) }
+                    else { try await GalleryFilesystemTransfer.move(item: item, to: target, sourceAlbum: sourceAlbum) }
                 }
                 manager.clearSelection(silent: true)
                 await manager.loadAlbums()
@@ -1662,7 +1626,7 @@ struct GalleryMoveSheet: View {
     private func destinationButton(_ album: GalleryAlbum, accessibilityPrefix: String) -> some View {
         Button { transferSelection(to: album) } label: {
             HStack(spacing: 12) {
-                Image(systemName: album.filesystemAlbum == nil ? "rectangle.stack" : "folder")
+                Image(systemName: album.sourceSymbol)
                     .font(.callout.weight(.semibold)).foregroundStyle(LensLabTheme.cyan).frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.title).font(.callout.weight(.semibold)).foregroundStyle(LensLabTheme.ink).lineLimit(1)
@@ -1740,11 +1704,6 @@ struct GalleryMoveSheet: View {
             }
         }
         .padding(18).frame(width: 580, height: 680).galleryLightBackdrop(cornerRadius: 24)
-        .onAppear {
-            hasSharpSceneSelection = hasFilesystemSelection && manager.selectedIndexes.contains {
-                manager.mediaItem(at: $0)?.isSharpScene == true
-            }
-        }
     }
 }
 
@@ -1987,6 +1946,7 @@ private struct GalleryDestructiveButtonStyle: ButtonStyle {
                                 GalleryAlbumCard(
                                     id: sample.id,
                                     title: sample.title,
+                                    sourceSymbol: "photo.on.rectangle.angled",
                                     assetCount: sample.itemCount,
                                     isSelectionMode: false,
                                     isSelected: index == 1,

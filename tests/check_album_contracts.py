@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='gallery-album-contracts-') as tmp:
     types.write_text('import Foundation\n' + manager[start:end])
     cases = [
         [str(root / 'SimpleVisionGallery/Gallery/GalleryMoveHistory.swift'), str(fixtures / 'MoveHistoryHarness.swift')],
-        [str(types), str(fixtures / 'DeletionPlanHarness.swift')],
+        [str(root / 'SimpleVisionGallery/Gallery/GalleryFilesystemModels.swift'), str(types), str(fixtures / 'DeletionPlanHarness.swift')],
     ]
     for index, files in enumerate(cases):
         binary = tmp / f'check-{index}'

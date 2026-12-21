@@ -20,18 +20,21 @@ enum GalleryFilesystemTransfer {
     }
 
     static func allows(_ item: GalleryMediaItem, to destination: GalleryAlbum) -> Bool {
+        // Recycle Bin entries must go through restore or permanent-delete so
+        // the JSON journal and the visible Files copy stay in sync.
+        if item.filesystemRecord?.id.hasPrefix("filesystem.recycle.") == true { return false }
         let kind = item.filesystemRecord?.mediaKind ?? (item.isSharpScene ? .sharpScene : (item.mediaType == .video ? .video : .photo))
         let source: GalleryFilesystemTransferPolicy.Store = item.filesystemRecord == nil ? .photos : .filesystem
         let target: GalleryFilesystemTransferPolicy.Store = destination.filesystemAlbum == nil ? .photos : .filesystem
         return GalleryFilesystemTransferPolicy.allows(kind, from: source, to: target)
     }
 
-    static func copy(item: GalleryMediaItem, to destination: GalleryAlbum) async throws {
-        try await transfer(item: item, to: destination, move: false)
+    static func copy(item: GalleryMediaItem, to destination: GalleryAlbum, sourceAlbum: GalleryAlbum? = nil) async throws {
+        try await transfer(item: item, to: destination, move: false, sourceAlbum: sourceAlbum)
     }
 
-    static func move(item: GalleryMediaItem, to destination: GalleryAlbum) async throws {
-        try await transfer(item: item, to: destination, move: true)
+    static func move(item: GalleryMediaItem, to destination: GalleryAlbum, sourceAlbum: GalleryAlbum? = nil) async throws {
+        try await transfer(item: item, to: destination, move: true, sourceAlbum: sourceAlbum)
         GalleryMoveHistory.shared.recordSuccessfulMove(to: destination.id)
         if let record = item.filesystemRecord {
             NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
@@ -39,11 +42,12 @@ enum GalleryFilesystemTransfer {
         }
     }
 
-    private static func transfer(item: GalleryMediaItem, to destination: GalleryAlbum, move: Bool) async throws {
+    private static func transfer(item: GalleryMediaItem, to destination: GalleryAlbum, move: Bool,
+                                 sourceAlbum: GalleryAlbum?) async throws {
         guard allows(item, to: destination) else { throw GalleryFilesystemError.sceneDestination }
         guard let target = destination.filesystemAlbum else {
-            if case .photos(let asset) = item, !move {
-                try await copyPhotoToAlbum(asset, destination: destination)
+            if case .photos(let asset) = item {
+                try await addPhotoToAlbum(asset, destination: destination, sourceAlbum: sourceAlbum, move: move)
                 return
             }
             guard case .filesystem(let record) = item, record.mediaKind != .sharpScene else {
@@ -95,13 +99,38 @@ enum GalleryFilesystemTransfer {
             if let placeholder { albumChange.addAssets([placeholder] as NSArray) }
         }
         guard placeholder != nil else { throw GalleryFilesystemError.unavailableAlbum }
-        if move { try await GalleryFilesystemAlbumService.shared.delete(record) }
+        if move { try await GalleryFilesystemAlbumService.shared.retireAfterTransfer(record) }
     }
 
-    private static func copyPhotoToAlbum(_ asset: PHAsset, destination: GalleryAlbum) async throws {
+    private static func addPhotoToAlbum(_ asset: PHAsset, destination: GalleryAlbum,
+                                        sourceAlbum: GalleryAlbum?, move: Bool) async throws {
         guard let collection = destination.collection, (asset.mediaType == .image || asset.mediaType == .video),
               collection.canPerform(.addContent) else {
             throw GalleryFilesystemError.unavailableAlbum
+        }
+        if move, let sourceCollection = sourceAlbum?.collection {
+            guard sourceCollection.localIdentifier != collection.localIdentifier else { return }
+            guard sourceCollection.canPerform(.removeContent) else { throw GalleryFilesystemError.unavailableAlbum }
+            var staged = false
+            try await PHPhotoLibrary.shared().performChanges {
+                guard let destinationChange = PHAssetCollectionChangeRequest(for: collection),
+                      let sourceChange = PHAssetCollectionChangeRequest(for: sourceCollection) else { return }
+                destinationChange.addAssets([asset] as NSArray)
+                sourceChange.removeAssets([asset] as NSArray)
+                staged = true
+            }
+            guard staged else { throw GalleryFilesystemError.unavailableAlbum }
+            return
+        }
+        if move {
+            var staged = false
+            try await PHPhotoLibrary.shared().performChanges {
+                guard let destinationChange = PHAssetCollectionChangeRequest(for: collection) else { return }
+                destinationChange.addAssets([asset] as NSArray)
+                staged = true
+            }
+            guard staged else { throw GalleryFilesystemError.unavailableAlbum }
+            return
         }
         let resources = PHAssetResource.assetResources(for: asset)
         guard !asset.mediaSubtypes.contains(.photoLive),

@@ -65,7 +65,6 @@ struct GalleryCinemaDesign: View {
                     .padding(.horizontal, 16).padding(.vertical, 10)
                 ornamentNavigation("Albums", symbol: "square.grid.2x2", selected: context.manager.librarySection == .albums || context.manager.librarySection == .unfiled) { context.selectSection(.albums) }
                 ornamentNavigation("Photos", symbol: "photo.on.rectangle", selected: context.manager.librarySection == .photos) { context.selectSection(.photos) }
-                ornamentNavigation("Folders", symbol: "folder", selected: context.manager.librarySection == .folders) { context.selectSection(.folders) }
                 ornamentNavigation("Recycle Bin", symbol: "trash", selected: context.manager.librarySection == .recycleBin) { context.selectSection(.recycleBin) }
                 Divider().padding(.horizontal, 12)
                 ornamentNavigation("Settings", symbol: "gearshape", selected: false, action: context.showSettings)
@@ -78,11 +77,18 @@ struct GalleryCinemaDesign: View {
             attachmentAnchor: .scene(UnitPoint3D(x: 0.5, y: 0, z: 0.5)), contentAlignment: .bottom) {
             HStack(spacing: 20) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(context.manager.selectedAlbum?.title ?? "Albums")
-                        .font(.title2.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(maxWidth: 240, alignment: .leading)
-                        .help(context.manager.selectedAlbum?.title ?? "Albums")
+                    if let album = context.manager.selectedAlbum {
+                        Label(album.title, systemImage: album.sourceSymbol)
+                            .font(.title2.weight(.semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: 240, alignment: .leading)
+                            .help(album.title)
+                    } else {
+                        Text("Albums")
+                            .font(.title2.weight(.semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: 240, alignment: .leading)
+                    }
                     if context.hasOpenAlbum {
                         Text("\(context.manager.totalAssetCount) items").font(.callout).foregroundStyle(CinemaPalette.secondaryText)
                     } else { collectionCount }
@@ -150,7 +156,6 @@ struct GalleryCinemaDesign: View {
 
             sectionButton(.albums, symbol: "square.grid.2x2.fill", title: "Albums")
             sectionButton(.photos, symbol: "photo.on.rectangle", title: "Photos")
-            sectionButton(.folders, symbol: "folder", title: "Folders")
             sectionButton(.recycleBin, symbol: "trash", title: "Recycle Bin")
 
 
@@ -208,53 +213,11 @@ struct GalleryCinemaDesign: View {
         .contentShape([.interaction, .hoverEffect], RoundedRectangle(cornerRadius: 15))
     }
 
-    private func openFolder(_ album: GalleryAlbum) {
-        if album.filesystemAlbum?.isAvailable == false { context.relinkFolder(album) }
-        else { context.openAlbum(album) }
-    }
-
-    private var folderSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Folders", systemImage: "folder").font(.headline)
-                Spacer()
-                Button("Add Folder…", systemImage: "plus", action: context.addFolder)
-                Button("Import .sharpscene…", systemImage: "square.and.arrow.down", action: context.importScene)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 245), spacing: 8)], spacing: 8) {
-                ForEach(context.albums.filter { $0.filesystemAlbum != nil }) { album in
-                    Button { openFolder(album) } label: {
-                        HStack {
-                            if album.filesystemAlbum?.isAvailable == true {
-                                context.cover(album).frame(width: 54, height: 54)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                            } else {
-                                Image(systemName: "folder.badge.questionmark")
-                            }
-                            VStack(alignment: .leading) {
-                                Text(album.title).lineLimit(1)
-                                if album.filesystemAlbum?.isAvailable == false {
-                                    Text("Unavailable — Relink Folder").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .contextMenu { GalleryDesignAlbumActions(context: context, album: album) }
-                    .accessibilityIdentifier("gallery-album-\(album.id)")
-                }
-            }
-        }
-        .padding(.bottom, 12)
-    }
-
     private func albumLobby(width: CGFloat, showsHeader: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             if showsHeader {
             HStack(alignment: .firstTextBaseline) {
-                Text(context.manager.librarySection == .folders ? "Folders" : "Albums").font(.system(size: 32, weight: .semibold))
+                Text("Albums").font(.system(size: 32, weight: .semibold))
                 Spacer()
                 collectionCount
             }
@@ -268,18 +231,17 @@ struct GalleryCinemaDesign: View {
 
             if context.manager.isLoadingAlbums && context.albums.isEmpty {
                 loadingState
-            } else if context.albums.isEmpty && context.manager.librarySection != .folders {
+            } else if context.albums.isEmpty {
                 emptyState
             } else {
                 ScrollView {
-                    if context.manager.librarySection == .folders { folderSection }
                     LazyVGrid(
                         columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top),
                             count: dynamicTypeSize.isAccessibilitySize ? 1 : (width < 1100 ? 2 : 3)),
                         alignment: .leading,
                         spacing: 8
                     ) {
-                        ForEach(context.albums.filter { $0.filesystemAlbum == nil }) { album in
+                        ForEach(context.albums) { album in
                             albumCard(album)
                         }
                     }
@@ -388,11 +350,13 @@ private extension GalleryCinemaDesign {
                     .aspectRatio(dynamicTypeSize.isAccessibilitySize ? 16.0 / 9.0 : 1, contentMode: .fit)
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(album.title)
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
+                        Label {
+                            Text(album.title).lineLimit(2).multilineTextAlignment(.leading)
+                        } icon: {
+                            Image(systemName: album.sourceSymbol)
+                        }
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
                         Text(album.assetCount == 1 ? "1 item" : "\(album.assetCount) items")
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.92))
@@ -409,6 +373,16 @@ private extension GalleryCinemaDesign {
                             .padding(.horizontal, 11).padding(.vertical, 8)
                             .foregroundStyle(CinemaPalette.background)
                             .background(CinemaPalette.accent, in: Capsule())
+                            .padding(12)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if album.filesystemAlbum?.isAvailable == false {
+                        Label("Unavailable · Relink", systemImage: "exclamationmark.folder.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).padding(.vertical, 8)
+                            .foregroundStyle(CinemaPalette.background)
+                            .background(CinemaPalette.lavender, in: Capsule())
                             .padding(12)
                     }
                 }
