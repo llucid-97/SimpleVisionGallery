@@ -375,7 +375,7 @@ actor GalleryFilesystemAlbumService {
     /// Retires a source after a destination copy has already committed. A failed
     /// verification preserves the source and reports the move as incomplete.
     func retireAfterTransfer(_ record: GalleryFilesystemMediaRecord,
-                             expectedResourceID: (any NSCopying & NSSecureCoding & NSObjectProtocol)? = nil) throws {
+                             expectedResourceID: Data? = nil) throws {
         let album = try album(record.albumID)
         guard album.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
         let root = try resolveRoot(album)
@@ -404,7 +404,7 @@ actor GalleryFilesystemAlbumService {
         let sourceLease = try record.lease()
         defer { withExtendedLifetime(sourceLease) {} }
         try verifyUnchanged(record, at: sourceLease.url)
-        let resourceID = try sourceLease.url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let resourceID = GalleryFileIdentity(sourceLease.url).resourceID
         let target = try write(sourceLease.url, filename: record.filename, to: id, sourceLeaseHeld: true)
         if move { try retireAfterTransfer(record, expectedResourceID: resourceID) }
         return target
@@ -511,7 +511,7 @@ actor GalleryFilesystemAlbumService {
     }
 
     func verifyUnchanged(_ record: GalleryFilesystemMediaRecord, at url: URL,
-                         expectedResourceID: (any NSCopying & NSSecureCoding & NSObjectProtocol)? = nil) throws {
+                         expectedResourceID: Data? = nil) throws {
         let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey])
         guard values.isSymbolicLink != true, Int64(values.fileSize ?? -1) == record.fileSize,
               let changed = values.contentModificationDate,
@@ -519,8 +519,7 @@ actor GalleryFilesystemAlbumService {
             throw GalleryFilesystemError.unavailableAlbum
         }
         if let expectedResourceID {
-            guard let actualResourceID = values.fileResourceIdentifier,
-                  expectedResourceID.isEqual(actualResourceID) else {
+            guard GalleryFileIdentity(path: url.path, values: values).resourceID == expectedResourceID else {
                 throw GalleryFilesystemError.unavailableAlbum
             }
         }

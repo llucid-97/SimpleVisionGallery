@@ -90,6 +90,7 @@ enum GalleryFilesystemTransfer {
         defer { withExtendedLifetime(lease) {} }
         guard FileManager.default.fileExists(atPath: lease.url.path), let collection = destination.collection,
               collection.canPerform(.addContent) else { throw GalleryFilesystemError.unavailableAlbum }
+        let resourceID = GalleryFileIdentity(lease.url).resourceID
         var placeholder: PHObjectPlaceholder?
         try await PHPhotoLibrary.shared().performChanges {
             guard let albumChange = PHAssetCollectionChangeRequest(for: collection) else { return }
@@ -99,7 +100,7 @@ enum GalleryFilesystemTransfer {
             if let placeholder { albumChange.addAssets([placeholder] as NSArray) }
         }
         guard placeholder != nil else { throw GalleryFilesystemError.unavailableAlbum }
-        if move { try await GalleryFilesystemAlbumService.shared.retireAfterTransfer(record) }
+        if move { try await GalleryFilesystemAlbumService.shared.retireAfterTransfer(record, expectedResourceID: resourceID) }
     }
 
     private static func addPhotoToAlbum(_ asset: PHAsset, destination: GalleryAlbum,

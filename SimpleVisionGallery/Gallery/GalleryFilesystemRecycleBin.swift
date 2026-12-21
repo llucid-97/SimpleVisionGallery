@@ -35,7 +35,7 @@ extension GalleryFilesystemAlbumService {
         guard album.bookmarkData == record.albumBookmarkData else { throw GalleryFilesystemError.unavailableAlbum }
         let lease = try record.lease()
         defer { withExtendedLifetime(lease) {} }
-        let identity = try lease.url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let identity = GalleryFileIdentity(lease.url).resourceID
         try verifyUnchanged(record, at: lease.url, expectedResourceID: identity)
 
         let id = UUID()
@@ -190,7 +190,7 @@ extension GalleryFilesystemAlbumService {
     }
 
     private static func isSafeRelativePath(_ path: String) -> Bool {
-        !path.isEmpty && !path.hasPrefix("/") && !path.contains("\\") &&
+        !path.isEmpty && !path.hasPrefix("/") && !path.contains("\0") &&
             !path.split(separator: "/").contains("..") && !path.split(separator: "/").contains(".")
     }
 
