@@ -145,7 +145,7 @@ import Foundation
         let items = try await store.records(in: a.id)
         precondition(items.count == supported.count && Set(items.map(\.filename)) == Set(supported), "Indexed files \(items.map(\.relativePath))")
         precondition(items.filter { $0.mediaKind == .video }.count == 3)
-        let indexURL = root.appendingPathComponent("FilesystemAlbumIndexes/\(a.id.uuidString).json")
+        let indexURL = root.appendingPathComponent("FilesystemAlbumIndexes/\(a.id.uuidString).v2.json")
         let indexJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as! [[String: Any]]
         precondition(indexJSON.allSatisfy { $0["albumBookmarkData"] == nil || $0["albumBookmarkData"] is NSNull },
                      "Persistent index duplicated security-scoped bookmarks per media item")
@@ -397,5 +397,40 @@ import Foundation
         let childOnlyPlan = try await childOnlyStore.inspectFolder(batchParent)
         let childrenOnly = try await childOnlyStore.addFolders(childOnlyPlan, selected: ["One", "Two"], includeRoot: false)
         precondition(Set(childrenOnly.compactMap(\.relativeSubpath)) == ["One", "Two"] && childrenOnly.count == 2)
+
+        // Regression: /var vs /private/var symlink mismatch must never chop PreCookedScenes into dScenes/
+        let symlinkRoot = root.appendingPathComponent("PrivateSim", isDirectory: true)
+        let realScenes = symlinkRoot.appendingPathComponent("private/var/mobile/Documents/PreCookedScenes", isDirectory: true)
+        try files.createDirectory(at: realScenes, withIntermediateDirectories: true)
+        let sceneFile = realScenes.appendingPathComponent("01_small_cathedral_erp180_4k.sharpscene")
+        try Data("scene".utf8).write(to: sceneFile)
+        let varLink = symlinkRoot.appendingPathComponent("var", isDirectory: true)
+        try files.createSymbolicLink(at: varLink, withDestinationURL: symlinkRoot.appendingPathComponent("private/var", isDirectory: true))
+        let uncanonicalScenes = varLink.appendingPathComponent("mobile/Documents/PreCookedScenes", isDirectory: true)
+        let rel = GalleryFilesystemAlbumService.relativePath(of: sceneFile, under: uncanonicalScenes)
+        precondition(rel == "01_small_cathedral_erp180_4k.sharpscene", "Expected exact filename, got \(String(describing: rel))")
+        let symlinkStoreRoot = root.appendingPathComponent("SymlinkStore", isDirectory: true)
+        let symlinkStore = GalleryFilesystemAlbumService(root: symlinkStoreRoot)
+        let linkedScenes = try await symlinkStore.addFolders([uncanonicalScenes]).first!
+        let scannedScenes = try await symlinkStore.records(in: linkedScenes.id)
+        precondition(scannedScenes.count == 1 && scannedScenes[0].relativePath == "01_small_cathedral_erp180_4k.sharpscene",
+                     "Symlinked root scan corrupted relativePath: \(scannedScenes.map(\.relativePath))")
+        let sceneLease = try scannedScenes[0].lease()
+        precondition(files.fileExists(atPath: sceneLease.url.path))
+        // Legacy v1 index with corrupted dScenes/ path is dropped and self-healed on reload.
+        let indexDir = symlinkStoreRoot.appendingPathComponent("FilesystemAlbumIndexes", isDirectory: true)
+        let v2Index = indexDir.appendingPathComponent("\(linkedScenes.id.uuidString).v2.json")
+        let legacyIndex = indexDir.appendingPathComponent("\(linkedScenes.id.uuidString).json")
+        try files.removeItem(at: v2Index)
+        var corrupted = scannedScenes[0]
+        corrupted.relativePath = "dScenes/01_small_cathedral_erp180_4k.sharpscene"
+        try JSONEncoder().encode([corrupted]).write(to: legacyIndex, options: .atomic)
+        let healedStore = GalleryFilesystemAlbumService(root: symlinkStoreRoot)
+        let cachedHealed = await healedStore.cachedRecords(in: linkedScenes.id)
+        precondition(cachedHealed.isEmpty && !files.fileExists(atPath: legacyIndex.path),
+                     "Legacy v1 index must be ignored and deleted")
+        let rescannedHealed = try await healedStore.records(in: linkedScenes.id)
+        precondition(rescannedHealed.count == 1 && rescannedHealed[0].relativePath == "01_small_cathedral_erp180_4k.sharpscene" &&
+                     files.fileExists(atPath: v2Index.path))
     }
 }

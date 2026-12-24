@@ -309,17 +309,28 @@ actor GalleryFilesystemAlbumService {
     private func index(for id: UUID) -> [GalleryFilesystemMediaRecord] {
         if loadedRecordIndexes.contains(id) { return recordIndex[id] ?? [] }
         loadedRecordIndexes.insert(id)
+        // Drop any legacy v1 index written before symlink-normalized relative paths.
+        if let legacy = try? legacyIndexURL(for: id), FileManager.default.fileExists(atPath: legacy.path) {
+            try? FileManager.default.removeItem(at: legacy)
+        }
         guard let data = try? Data(contentsOf: indexURL(for: id)),
               let records = try? JSONDecoder().decode([GalleryFilesystemMediaRecord].self, from: data) else { return [] }
         guard let album = try? self.album(id) else { return [] }
         // albums() refreshed this hint under scope. Actual reads always use a lease.
         let root = album.lastKnownPathHint.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? (album.isBuiltInPreCooked ? try? preCookedURL(create: true) : nil)
-        var rebound = records
-        for position in rebound.indices {
-            rebound[position].albumBookmarkData = album.bookmarkData
-            rebound[position].albumRelativeSubpath = album.relativeSubpath
-            if let root { rebound[position].fileURL = root.appendingPathComponent(rebound[position].relativePath) }
+        let verifyLocalExistence = root.map { Self.isAppOwnedURL($0) && FileManager.default.fileExists(atPath: $0.path) } ?? false
+        var rebound: [GalleryFilesystemMediaRecord] = []
+        rebound.reserveCapacity(records.count)
+        for var entry in records {
+            entry.albumBookmarkData = album.bookmarkData
+            entry.albumRelativeSubpath = album.relativeSubpath
+            if let root {
+                let candidate = root.appendingPathComponent(entry.relativePath)
+                if verifyLocalExistence, !FileManager.default.fileExists(atPath: candidate.path) { continue }
+                entry.fileURL = candidate
+            }
+            rebound.append(entry)
         }
         recordIndex[id] = rebound
         return rebound
@@ -333,29 +344,54 @@ actor GalleryFilesystemAlbumService {
         }
         let data = try JSONEncoder().encode(portableRecords)
         try data.write(to: indexURL(for: id), options: .atomic)
+        if let legacy = try? legacyIndexURL(for: id), FileManager.default.fileExists(atPath: legacy.path) {
+            try? FileManager.default.removeItem(at: legacy)
+        }
     }
 
-    private func indexURL(for id: UUID) throws -> URL {
+    private func indexDirectory() throws -> URL {
         let base: URL
         if let sandboxRoot { base = sandboxRoot.appendingPathComponent("FilesystemAlbumIndexes", isDirectory: true) }
         else { base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("FilesystemAlbumIndexes", isDirectory: true) }
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("\(id.uuidString).json")
+        return base
+    }
+
+    private func indexURL(for id: UUID) throws -> URL {
+        try indexDirectory().appendingPathComponent("\(id.uuidString).v2.json")
+    }
+
+    private func legacyIndexURL(for id: UUID) throws -> URL {
+        try indexDirectory().appendingPathComponent("\(id.uuidString).json")
+    }
+
+    nonisolated static func relativePath(of url: URL, under root: URL) -> String? {
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        let standardized = url.standardizedFileURL.path
+        if standardized.hasPrefix(prefix) {
+            let relative = String(standardized.dropFirst(prefix.count))
+            return relative.isEmpty ? nil : relative
+        }
+        let canonicalURL = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonicalURL.hasPrefix(prefix) else { return nil }
+        let relative = String(canonicalURL.dropFirst(prefix.count))
+        return relative.isEmpty ? nil : relative
     }
 
     nonisolated private static func enumerateRecords(root: URL, album: GalleryFilesystemAlbum, keys: Set<URLResourceKey>,
                                                      excludedRoot: URL?,
                                                      reusing cached: [String: GalleryFilesystemMediaRecord] = [:]) throws -> [GalleryFilesystemMediaRecord] {
         let id = album.id
-        // Descendant symlinks are skipped. Resolve the common root once,
-        // instead of walking the same ancestors for each file.
+        // Descendant symlinks are skipped. Resolve the common root once so /var vs /private/var
+        // can never misalign prefix stripping.
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in true }) else { return [] }
+        guard let enumerator = FileManager.default.enumerator(at: canonicalRoot, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in true }) else { return [] }
         var result: [GalleryFilesystemMediaRecord] = []
         for case let url as URL in enumerator {
             try Task.checkCancellation()
-            let relative = String(url.path.dropFirst(root.path.count + (root.path.hasSuffix("/") ? 0 : 1)))
+            guard let relative = Self.relativePath(of: url, under: canonicalRoot) else { continue }
             if let excludedRoot, url.lastPathComponent == excludedRoot.lastPathComponent,
                url.standardizedFileURL.resolvingSymlinksInPath().path == excludedRoot.path {
                 enumerator.skipDescendants()
