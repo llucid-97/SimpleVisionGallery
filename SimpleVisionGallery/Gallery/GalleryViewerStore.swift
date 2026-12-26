@@ -213,7 +213,8 @@ final class GalleryViewerSession: ObservableObject, Identifiable {
         self.cursor = playlist.index.survivingCursor(cursor)
     }
 
-    var albumID: String { playlist.snapshot.album.id }
+    var sourceAlbum: GalleryAlbum { playlist.snapshot.album }
+    var albumID: String { sourceAlbum.id }
     var albumTitle: String { playlist.snapshot.album.title }
     var isRecycleBin: Bool {
         playlist.snapshot.album.virtualScope == .recycleBin || GalleryRecycleBin.isRecycleBin(playlist.snapshot.album)
@@ -372,12 +373,12 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
     }
 
     /// The sheet dismisses immediately. Serialize exports and keep navigation live during provider I/O.
-    func enqueueFileTransfer(_ item: GalleryMediaItem, copying: Bool,
+    func enqueueFileTransfer(_ item: GalleryMediaItem, copying: Bool, sourceAlbumID: String? = nil,
                              operation: @escaping @MainActor () async throws -> Void) {
         let prior = fileTransferTail
         fileTransferError = nil
         pendingFileTransfers += 1
-        if !copying { stageFilesystemMove(item) }
+        if !copying { stageFilesystemMove(item, sourceAlbumID: sourceAlbumID) }
         fileTransferTail = Task { @MainActor in
             await prior?.value
             defer {
@@ -395,13 +396,15 @@ final class GalleryViewerStore: NSObject, ObservableObject, PHPhotoLibraryChange
         }
     }
 
-    func stageFilesystemMove(_ item: GalleryMediaItem) {
+    private func stageFilesystemMove(_ item: GalleryMediaItem, sourceAlbumID: String?) {
         let identifier = item.localIdentifier
         for playlist in playlists.values {
             let position: Int?
             switch item {
             case .filesystem(let record): position = playlist.filesystemPositionByID[record.id]
             case .photos(let asset):
+                let album = playlist.snapshot.album
+                guard album.id == sourceAlbumID || album.virtualScope == .photos || album.virtualScope == .unfiled else { continue }
                 let sourceIndex = playlist.snapshot.fetch.index(of: asset)
                 position = sourceIndex == NSNotFound ? nil : playlist.displayIndex(forSource: sourceIndex)
             }

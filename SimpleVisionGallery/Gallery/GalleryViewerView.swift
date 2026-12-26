@@ -1319,7 +1319,7 @@ private struct GalleryViewerMoveSheet: View {
         if item.filesystemRecord != nil || album.filesystemAlbum != nil || copyMode {
             let copying = copyMode
             let sourceAlbum = self.sourceAlbum
-            store.enqueueFileTransfer(item, copying: copying) {
+            store.enqueueFileTransfer(item, copying: copying, sourceAlbumID: sourceAlbumID) {
                 if copying { try await GalleryFilesystemTransfer.copy(item: item, to: album, sourceAlbum: sourceAlbum) }
                 else { try await GalleryFilesystemTransfer.move(item: item, to: album, sourceAlbum: sourceAlbum) }
             }
@@ -1343,8 +1343,7 @@ private struct GalleryViewerMoveSheet: View {
     }
 
     private var sourceAlbum: GalleryAlbum? {
-        guard let albumID = store.session(sessionID)?.albumID else { return nil }
-        return availableAlbums.first { $0.id == albumID }
+        store.session(sessionID)?.sourceAlbum
     }
 }
 

@@ -37,7 +37,7 @@ struct GalleryAboutView: View {
                         Text("Photos brings together your Photos library, linked folders and pre-cooked scenes. It excludes items in Recycle Bin. Unfiled contains media that is not in a regular Photos album. These are virtual views; Gallery does not create extra albums for them.")
                     }
                     DisclosureGroup("Does moving or removing an item delete it?") {
-                        Text("Moving between Photos albums changes album membership. Moving to a folder saves a copy before asking Photos to delete the original. Choose Copy to keep both.")
+                        Text("Moving between Photos albums changes album membership. Moving to a folder saves the file, then puts the Photos original in Recycle Bin. Choose Copy to leave the original in place.")
                     }
                     DisclosureGroup("How do I use folders?") {
                         Text("Choose Albums, then Add Folders. Unlinking a folder keeps its files. You can also manage Pre-Cooked Scenes in Files.")

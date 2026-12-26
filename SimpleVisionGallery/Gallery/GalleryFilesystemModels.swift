@@ -168,12 +168,11 @@ nonisolated final class GalleryFilesystemLease: Sendable {
 }
 
 nonisolated enum GalleryFilesystemError: LocalizedError {
-    case alreadyLinked, sourceChanged, missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
+    case alreadyLinked, missingAlbum, unavailableAlbum, accessDenied, unsupportedFile, sceneDestination, corruptStore
 
     var errorDescription: String? {
         switch self {
         case .alreadyLinked: "This folder is already linked. Choose another folder."
-        case .sourceChanged: "The copy was saved. The original changed or could not be deleted from Photos."
         case .missingAlbum: "This folder album is no longer available."
         case .unavailableAlbum: "The folder is unavailable. Relink it to continue."
         case .accessDenied: "Simple Vision Gallery could not access this folder."

@@ -54,7 +54,8 @@ enum GalleryRecycleBin {
     /// from that album in the same Photos transaction. Virtual sources have no
     /// Photos collection to remove from and must preserve unrelated membership.
     @discardableResult
-    static func move(_ assets: [PHAsset], from source: PHAssetCollection?) async throws -> String {
+    static func move(_ assets: [PHAsset], from source: PHAssetCollection?,
+                     requireUnchangedAssets: Bool = false) async throws -> String {
         guard !assets.isEmpty else { throw GalleryRecycleBinError.noAssets }
         if moving { await withCheckedContinuation { waiters.append($0) } }
         moving = true
@@ -63,7 +64,7 @@ enum GalleryRecycleBin {
             else { waiters.removeFirst().resume() }
         }
         return try await Task.detached {
-            try await performMove(assets, from: source)
+            try await performMove(assets, from: source, requireUnchangedAssets: requireUnchangedAssets)
         }.value
     }
 
@@ -138,7 +139,8 @@ enum GalleryRecycleBin {
         NotificationCenter.default.post(name: .galleryAlbumWasDeleted, object: nil, userInfo: ["albumID": plan.albumID])
     }
 
-    private nonisolated static func performMove(_ assets: [PHAsset], from source: PHAssetCollection?) async throws -> String {
+    private nonisolated static func performMove(_ assets: [PHAsset], from source: PHAssetCollection?,
+                                                requireUnchangedAssets: Bool) async throws -> String {
         // Collections are immutable snapshots. Resolve current title/editability
         // so a rename cannot leave recycle behavior attached to the old name.
         let currentSource: PHAssetCollection?
@@ -158,7 +160,16 @@ enum GalleryRecycleBin {
 
         var createdIdentifier: String?
         var staged = false
+        var sourceChanged = false
         try await PHPhotoLibrary.shared().performChanges {
+            if requireUnchangedAssets {
+                // The Files copy represents these exact revisions. Keep changed originals in place.
+                guard assets.allSatisfy({ asset in
+                    guard let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject
+                    else { return false }
+                    return current.modificationDate == asset.modificationDate
+                }) else { sourceChanged = true; return }
+            }
             let sourceRequest = currentSource.flatMap { PHAssetCollectionChangeRequest(for: $0) }
             guard currentSource == nil || sourceRequest != nil else { return }
             let binRequest: PHAssetCollectionChangeRequest
@@ -174,16 +185,18 @@ enum GalleryRecycleBin {
             sourceRequest?.removeAssets(assets as NSFastEnumeration)
             staged = true
         }
+        guard !sourceChanged else { throw GalleryRecycleBinError.sourceChanged }
         guard staged else { throw GalleryRecycleBinError.changeUnavailable }
         return bin?.localIdentifier ?? createdIdentifier ?? ""
     }
 }
 
 private nonisolated enum GalleryRecycleBinError: LocalizedError {
-    case noAssets, alreadyInBin, sourceNotEditable, binNotEditable, changeUnavailable
+    case noAssets, alreadyInBin, sourceNotEditable, binNotEditable, changeUnavailable, sourceChanged
 
     var errorDescription: String? {
         switch self {
+        case .sourceChanged: return "The copy was saved. The original changed and was kept in Photos."
         case .noAssets: return "Select at least one item first."
         case .alreadyInBin: return "Items are already in Recycle Bin. Review them there before permanent deletion."
         case .sourceNotEditable: return "Photos does not allow removing items from this album."
