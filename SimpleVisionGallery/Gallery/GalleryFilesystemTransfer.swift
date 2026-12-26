@@ -78,9 +78,7 @@ enum GalleryFilesystemTransfer {
             try await writePhotoResource(resource, to: temporary)
             _ = try await GalleryFilesystemAlbumService.shared.write(temporary, filename: resource.originalFilename, to: target.id)
             if move {
-                // The usual permanent-delete queue requires Recycle Bin membership.
-                // This move has already saved the original outside Photos.
-                try await retireExportedPhoto(asset)
+                try await retireExportedPhoto(asset, sourceAlbum: sourceAlbum)
             }
         }
     }
@@ -170,15 +168,13 @@ enum GalleryFilesystemTransfer {
         }
     }
 
-    private static func retireExportedPhoto(_ asset: PHAsset) async throws {
-        var staged = false
-        try await PHPhotoLibrary.shared().performChanges {
-            guard let current = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil).firstObject,
-                  current.modificationDate == asset.modificationDate, current.canPerform(.delete) else { return }
-            PHAssetChangeRequest.deleteAssets([current] as NSArray)
-            staged = true
+    private static func retireExportedPhoto(_ asset: PHAsset, sourceAlbum: GalleryAlbum?) async throws {
+        try await GalleryRecycleBin.move([asset], from: sourceAlbum?.collection, requireUnchangedAssets: true)
+        if let sourceID = sourceAlbum?.collection?.localIdentifier {
+            GalleryViewerStore.shared.removeFromAlbum(sourceID, assets: [asset])
         }
-        guard staged else { throw GalleryFilesystemError.sourceChanged }
+        GalleryViewerStore.shared.synchronizeVirtualMembershipAfterMutation(assets: [asset],
+            addedToAlbum: true, recycling: true, removedFromSource: sourceAlbum?.collection != nil)
     }
 }
 #endif

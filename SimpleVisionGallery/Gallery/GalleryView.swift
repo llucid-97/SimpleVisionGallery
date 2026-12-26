@@ -919,6 +919,12 @@ struct GalleryView: View {
 
     private var selectionMenuOptions: some View {
         Group {
+            if manager.canSelectBetween {
+                Button("Select Between", systemImage: "checkmark.rectangle.stack") {
+                    manager.selectBetweenEndpoints()
+                }
+                .disabled(manager.isPerformingOperation)
+            }
             if !manager.selectedIndexes.contains(where: { manager.mediaItem(at: $0)?.filesystemRecord != nil }) {
                 Button("Share", systemImage: "square.and.arrow.up") {
                     do { sharing.start(assets: try manager.selectedAssets()) }
@@ -1281,10 +1287,10 @@ struct GalleryView: View {
     private var mediaInteractionHint: String {
         #if os(visionOS)
             return isSelectingMedia || manager.isSelectionMode
-                ? "Tap to select. Long pinch the first item for a range start, then long pinch the end item."
+                ? "Tap the first and last items, then Select Between. Long pinch also selects a range."
                 : "Tap to open a slideshow. Long pinch to select items or start a range."
         #else
-            return "Click to select. Press and hold the first item for a range start, then hold the end item."
+            return "Click the first and last items, then Select Between. Press and hold also selects a range."
         #endif
     }
 
@@ -1324,18 +1330,23 @@ private struct GalleryAssetGrid: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            if let anchor = manager.rangeAnchorIndex {
+            if manager.canSelectBetween {
+                HStack {
+                    Text("Items \(manager.rangeSelectionEndpoints[0] + 1)–\(manager.rangeSelectionEndpoints[1] + 1)")
+                        .font(.callout).foregroundStyle(LensLabTheme.mutedInk)
+                    Spacer()
+                    Button("Select Between", systemImage: "checkmark.rectangle.stack") {
+                        manager.selectBetweenEndpoints()
+                    }
+                    .buttonStyle(LensLabSecondaryButtonStyle())
+                    .accessibilityIdentifier("gallery-select-between")
+                }
+            } else if let anchor = manager.rangeAnchorIndex {
                 Text("Range starts at item \(anchor + 1). Long pinch the end item to select through it.")
                     .font(.caption.weight(.semibold)).foregroundStyle(LensLabTheme.ink)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                     .background(LensLabTheme.card, in: RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("gallery-range-anchor-status")
-            } else if manager.selectedCount > 0 {
-                Text("Long pinch the first item for a range start, then long pinch the end item.")
-                    .font(.caption).foregroundStyle(LensLabTheme.mutedInk).padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(LensLabTheme.card, in: RoundedRectangle(cornerRadius: 12))
-                    .accessibilityIdentifier("gallery-range-selection-hint")
             }
             LazyVGrid(columns: columns, spacing: GalleryMediaGridLayout.gap) {
                 ForEach(0..<manager.visibleAssetCount, id: \.self) { index in

@@ -62,6 +62,8 @@ Keep parent and child folders as separate albums. Skip duplicate links by canoni
 
 Photos combines images, videos and SHARP scenes from all available folders with Photos assets. Sort, filter, search, select and open one shared order. Scenes can move or copy only to folders. Open cached folder metadata before background reconciliation. Reuse unchanged entries by album ID, relative path, size and modification date. Keep thumbnail decoding off the main actor and bound memory and disk use.
 
+After a Photos-to-folder move saves the file, move the unchanged original to the Photos Recycle Bin album without deleting it from the library. Remove only the source album membership. Copy leaves memberships unchanged. The viewer may skip confirmation for recycling files when the user turns it off. Permanent deletion still requires confirmation.
+
 Folder deletion moves original bytes into a visible `Documents/RecycleBin/<UUID>/` entry with recovery metadata. Restore to the original subfolder without overwriting any file. If the folder is unavailable or unlinked, keep the entry and show the error. Restore Photos items by removing their bin membership. Permanent deletion and Empty Bin freeze the reviewed items from both stores. Empty Bin includes filtered-out entries. Cancel changes nothing.
 
 ## Recent Move albums work for both stores

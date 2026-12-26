@@ -476,6 +476,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
     @Published var selectedIndexes = IndexSet()
     @Published var rangeAnchorIndex: Int?
+    @Published private(set) var rangeSelectionEndpoints: [Int] = []
     @Published var isLoadingAlbums = false
     @Published var isLoadingAlbum = false
     @Published var loadedAlbumCount = 0
@@ -1617,11 +1618,14 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
 
         if selectedIndexes.contains(index) {
             selectedIndexes.remove(index)
+            rangeSelectionEndpoints.removeAll { $0 == index }
             if rangeAnchorIndex == index {
                 rangeAnchorIndex = nil
             }
         } else {
             selectedIndexes.insert(index)
+            rangeSelectionEndpoints.append(index)
+            rangeSelectionEndpoints = Array(rangeSelectionEndpoints.suffix(2))
         }
         selectionFeedbackSignal += 1
 
@@ -1633,8 +1637,24 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         }
     }
 
+    var canSelectBetween: Bool {
+        rangeSelectionEndpoints.count == 2 && rangeSelectionEndpoints.allSatisfy {
+            $0 >= 0 && $0 < totalAssetCount && selectedIndexes.contains($0)
+        }
+    }
+
+    func selectBetweenEndpoints() {
+        guard canSelectBetween else { return }
+        insertSelectionRange(from: rangeSelectionEndpoints[0], to: rangeSelectionEndpoints[1])
+        rangeSelectionEndpoints.removeAll()
+        rangeAnchorIndex = nil
+        selectionFeedbackSignal += 1
+        showToast(.info, "Range selected. \(selectedCount) items selected")
+    }
+
     func handleLongPinch(index: Int) {
         guard index >= 0, index < totalAssetCount else { return }
+        rangeSelectionEndpoints.removeAll()
 
         if let anchor = rangeAnchorIndex {
             insertSelectionRange(from: anchor, to: index)
@@ -1651,6 +1671,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     }
 
     func clearSelection(silent: Bool = false) {
+        rangeSelectionEndpoints.removeAll()
         selectedIndexes.removeAll()
         rangeAnchorIndex = nil
         if !silent {
@@ -1661,6 +1682,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
     /// Select every asset in the current PhotoKit result, including pages not yet displayed.
     func selectAllAssets() {
         guard totalAssetCount > 0, assetFetchResult != nil else { return }
+        rangeSelectionEndpoints.removeAll()
         selectedIndexes = IndexSet(integersIn: 0..<totalAssetCount)
         rangeAnchorIndex = nil
         selectionFeedbackSignal += 1
@@ -2347,6 +2369,7 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         showSortingProgress: Bool,
         resetPaging: Bool = false
     ) async {
+        rangeSelectionEndpoints.removeAll()
         guard let selectedAlbum else {
             closeAlbum()
             return
