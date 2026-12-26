@@ -3,6 +3,8 @@ import Foundation
 import simd
 
 enum GalleryViewerPreferences {
+    static let confirmRecycleKey = "gallery.viewer.confirmMoveToRecycleBin.v1"
+    static let defaultConfirmRecycle = true
     static let prefetchWindowKey = "gallery.spatialPrefetchWindow.v1"
     static let backwardPrefetchWindowKey = "gallery.spatialBackwardPrefetchWindow.v1"
     static let experimentalSharpViewerKey = "gallery.viewer.experimentalSharpViewer.v1"

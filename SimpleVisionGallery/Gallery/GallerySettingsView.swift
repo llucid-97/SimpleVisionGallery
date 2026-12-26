@@ -7,6 +7,8 @@ struct GallerySettingsView: View {
     @AppStorage(GalleryAppearance.accentColorKey)
     private var accentRGB = GalleryAppearance.defaultAccentRGB
     #if os(visionOS)
+    @AppStorage(GalleryViewerPreferences.confirmRecycleKey)
+    private var confirmMoveToRecycleBin = GalleryViewerPreferences.defaultConfirmRecycle
     @AppStorage(GalleryViewerPreferences.experimentalSharpViewerKey)
     private var experimentalSharpViewerEnabled = GalleryViewerPreferences.defaultExperimentalSharpViewerEnabled
     @AppStorage(GalleryViewerPreferences.pairedYawKey)
@@ -60,6 +62,12 @@ struct GallerySettingsView: View {
 
                     Divider()
                     #if os(visionOS)
+                    GallerySettingsSection(title: "Viewer") {
+                        Toggle("Confirm Before Recycling Files", isOn: $confirmMoveToRecycleBin)
+                            .tint(LensLabTheme.cyan)
+                            .accessibilityIdentifier("gallery-confirm-recycle")
+                    }
+                    Divider()
                     GallerySettingsSection(title: "Slideshow") {
                         Stepper(value: $prefetchWindow, in: GalleryViewerPreferences.prefetchWindowRange) {
                             HStack {

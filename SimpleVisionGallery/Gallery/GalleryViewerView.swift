@@ -300,6 +300,8 @@ private struct GalleryViewerPane: View {
     @State private var inlineAppleComparison = false
     @State private var actionError: String?
     @StateObject private var sharing = GalleryShareController()
+    @AppStorage(GalleryViewerPreferences.confirmRecycleKey)
+    private var confirmMoveToRecycleBin = GalleryViewerPreferences.defaultConfirmRecycle
     @State private var pendingDelete: GalleryViewerDeleteTarget?
     @State private var loadedKey: GalleryViewerLoadKey?
     @AppStorage(GalleryViewerPreferences.prefetchWindowKey)
@@ -641,17 +643,21 @@ private struct GalleryViewerPane: View {
                         : "\(record.filename) will be moved to the app's Recycle Bin."),
                     primaryButton: .destructive(Text(fromRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")) {
                         pendingDelete = nil
-                        store.enqueueFileTransfer(.filesystem(record), copying: false) {
-                            if fromRecycleBin {
-                                try await GalleryFilesystemAlbumService.shared.deletePermanently(record)
-                            } else {
-                                try await GalleryFilesystemAlbumService.shared.delete(record)
-                            }
-                            NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
-                                object: nil, userInfo: ["sourceIdentifierSet": Set([record.id])])
-                        }
+                        deleteFile(record, permanently: fromRecycleBin)
                     }, secondaryButton: .cancel())
             }
+        }
+    }
+
+    private func deleteFile(_ record: GalleryFilesystemMediaRecord, permanently: Bool) {
+        store.enqueueFileTransfer(.filesystem(record), copying: false) {
+            if permanently {
+                try await GalleryFilesystemAlbumService.shared.deletePermanently(record)
+            } else {
+                try await GalleryFilesystemAlbumService.shared.delete(record)
+            }
+            NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+                object: nil, userInfo: ["sourceIdentifierSet": Set([record.id])])
         }
     }
 
@@ -732,8 +738,8 @@ private struct GalleryViewerPane: View {
     private func mediaStage(height: CGFloat) -> some View {
         ZStack {
             // Two overlapping RealityViews hide native photos on visionOS.
-            // Keep the video host stable across videos, and unmount it for images.
-            if session.currentItem?.mediaType == .video {
+            // Unmount the native video surface while confirming so it cannot occlude the alert.
+            if session.currentItem?.mediaType == .video && pendingDelete == nil {
                 GallerySpatialVideoView(
                     player: media.isSpatialVideo ? media.player : nil,
                     component: media.isSpatialVideo ? media.spatialVideoComponent : nil,
@@ -903,6 +909,10 @@ private struct GalleryViewerPane: View {
             Button {
                 actionError = nil
                 if let record = session.currentItem?.filesystemRecord {
+                    if !isInRecycleBin && !confirmMoveToRecycleBin {
+                        deleteFile(record, permanently: false)
+                        return
+                    }
                     media.setPresentationCovered(true)
                     pendingDelete = GalleryViewerDeleteTarget(item: .filesystem(record), sessionID: session.id)
                     return
