@@ -75,6 +75,7 @@ struct GalleryViewerWindowRoot: View {
     private var pairedPitch = GalleryViewerPreferences.defaultPairedPitch
     @State private var moreSessionID: UUID?
     @State private var morePopoverCovered = false
+    @State private var pendingDelete: GalleryViewerDeleteTarget?
     @State private var moveTarget: GalleryViewerMoveTarget?
     private var paired: Bool { value?.sessionIDs.count == 2 }
     private var paneWidth: CGFloat { paired ? 500 : 700 }
@@ -115,6 +116,7 @@ struct GalleryViewerWindowRoot: View {
                         if let session = store.session(sessionID) {
                             GalleryViewerPane(
                                 session: session,
+                                pendingDelete: $pendingDelete,
                                 moveTarget: $moveTarget,
                                 moreSessionID: $moreSessionID,
                                 morePopoverCovered: $morePopoverCovered,
@@ -175,6 +177,30 @@ struct GalleryViewerWindowRoot: View {
                 }
             } else {
                 unavailableView.frame(width: 500, height: 450)
+            }
+        }
+        .alert(item: $pendingDelete) { target in
+            switch target.item {
+            case let .photos(asset):
+                return Alert(title: Text("Delete permanently from Photos?"),
+                    message: Text("This item will be removed from the Photos library and cannot be recovered from the Recycle Bin."),
+                    primaryButton: .destructive(Text("Delete Permanently")) {
+                        GalleryDeleteQueue.shared.enqueuePermanentPhotosDelete(asset: asset,
+                            sourceAlbumID: target.sourceAlbumID, sessionID: target.sessionID)
+                        pendingDelete = nil
+                    },
+                    secondaryButton: .cancel())
+            case let .filesystem(record):
+                let fromRecycleBin = record.id.hasPrefix("filesystem.recycle.")
+                    || store.session(target.sessionID)?.isRecycleBin == true
+                return Alert(title: Text(fromRecycleBin ? "Delete permanently?" : "Move to Recycle Bin?"),
+                    message: Text(fromRecycleBin
+                        ? "\(record.filename) will be permanently deleted."
+                        : "\(record.filename) will be moved to the app's Recycle Bin."),
+                    primaryButton: .destructive(Text(fromRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")) {
+                        pendingDelete = nil
+                        store.deleteFile(record, permanently: fromRecycleBin)
+                    }, secondaryButton: .cancel())
             }
         }
         .sheet(item: $moveTarget) { target in
@@ -268,8 +294,23 @@ private struct GallerySharpComparisonKey: Equatable {
     let photoKey: String
 }
 
+private extension GalleryViewerStore {
+    func deleteFile(_ record: GalleryFilesystemMediaRecord, permanently: Bool) {
+        enqueueFileTransfer(.filesystem(record), copying: false) {
+            if permanently {
+                try await GalleryFilesystemAlbumService.shared.deletePermanently(record)
+            } else {
+                try await GalleryFilesystemAlbumService.shared.delete(record)
+            }
+            NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
+                object: nil, userInfo: ["sourceIdentifierSet": Set([record.id])])
+        }
+    }
+}
+
 private struct GalleryViewerPane: View {
     @ObservedObject var session: GalleryViewerSession
+    @Binding var pendingDelete: GalleryViewerDeleteTarget?
     @Binding var moveTarget: GalleryViewerMoveTarget?
     @Binding var moreSessionID: UUID?
     @Binding var morePopoverCovered: Bool
@@ -302,7 +343,6 @@ private struct GalleryViewerPane: View {
     @StateObject private var sharing = GalleryShareController()
     @AppStorage(GalleryViewerPreferences.confirmRecycleKey)
     private var confirmMoveToRecycleBin = GalleryViewerPreferences.defaultConfirmRecycle
-    @State private var pendingDelete: GalleryViewerDeleteTarget?
     @State private var loadedKey: GalleryViewerLoadKey?
     @AppStorage(GalleryViewerPreferences.prefetchWindowKey)
     private var prefetchWindow = GalleryViewerPreferences.defaultPrefetchWindow
@@ -623,42 +663,6 @@ private struct GalleryViewerPane: View {
             if let target = moveTarget, target.sessionID == session.id,
                target.assetID != newID { moveTarget = nil }
         }
-        .alert(item: $pendingDelete) { target in
-            switch target.item {
-            case let .photos(asset):
-                return Alert(title: Text("Delete permanently from Photos?"),
-                    message: Text("This item will be removed from the Photos library and cannot be recovered from the Recycle Bin."),
-                    primaryButton: .destructive(Text("Delete Permanently")) {
-                        deleteQueue.enqueuePermanentPhotosDelete(asset: asset,
-                            sourceAlbumID: target.sourceAlbumID, sessionID: target.sessionID)
-                        pendingDelete = nil
-                    },
-                    secondaryButton: .cancel())
-            case let .filesystem(record):
-                let fromRecycleBin = record.id.hasPrefix("filesystem.recycle.")
-                    || store.session(target.sessionID)?.isRecycleBin == true
-                return Alert(title: Text(fromRecycleBin ? "Delete permanently?" : "Move to Recycle Bin?"),
-                    message: Text(fromRecycleBin
-                        ? "\(record.filename) will be permanently deleted."
-                        : "\(record.filename) will be moved to the app's Recycle Bin."),
-                    primaryButton: .destructive(Text(fromRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")) {
-                        pendingDelete = nil
-                        deleteFile(record, permanently: fromRecycleBin)
-                    }, secondaryButton: .cancel())
-            }
-        }
-    }
-
-    private func deleteFile(_ record: GalleryFilesystemMediaRecord, permanently: Bool) {
-        store.enqueueFileTransfer(.filesystem(record), copying: false) {
-            if permanently {
-                try await GalleryFilesystemAlbumService.shared.deletePermanently(record)
-            } else {
-                try await GalleryFilesystemAlbumService.shared.delete(record)
-            }
-            NotificationCenter.default.post(name: .galleryFilesystemDidRemoveItems,
-                object: nil, userInfo: ["sourceIdentifierSet": Set([record.id])])
-        }
     }
 
     private var viewerDetails: some View {
@@ -910,7 +914,7 @@ private struct GalleryViewerPane: View {
                 actionError = nil
                 if let record = session.currentItem?.filesystemRecord {
                     if !isInRecycleBin && !confirmMoveToRecycleBin {
-                        deleteFile(record, permanently: false)
+                        store.deleteFile(record, permanently: false)
                         return
                     }
                     media.setPresentationCovered(true)
