@@ -44,6 +44,10 @@ python3 tests/check_viewer_album_refresh.py
 
 Run `python3 tests/run_core_checks.py` for the full host suite.
 
+## Selecting a range
+
+Choose **Select**, tap two items in either order, then choose **Select Between** above the grid or in the **More** menu. Gallery includes both endpoints and keeps earlier selections. Repeat for another range, or long pinch each endpoint to fill the range immediately.
+
 ## Folders
 
 Choose **Albums → Add Folders** to link one or more directories. Browse their contents alongside your library in **Photos**. Use its menu to create a subfolder, relink an unavailable folder, or unlink it without deleting files. **Pre-Cooked Scenes** lives in the app’s Documents directory and is visible in Files.
