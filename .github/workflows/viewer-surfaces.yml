@@ -1,0 +1,20 @@
+name: Viewer surfaces
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  viewer-surfaces:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify that viewer menus exclude native media
+        run: python3 tests/check_viewer_modal_surfaces.py
