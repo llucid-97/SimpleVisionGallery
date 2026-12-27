@@ -54,7 +54,6 @@ struct GallerySpatialVideoView: View {
 
     let player: AVPlayer?
     let component: VideoPlayerComponent?
-    let currentCovered: Bool
     let lookahead: GallerySpatialVideoLookahead?
     let isCurrentPlayer: (AVPlayer) -> Bool
     let onLookaheadDidAttach: (GallerySpatialVideoLookahead, Entity) -> Bool
@@ -111,7 +110,7 @@ struct GallerySpatialVideoView: View {
             // Height-only layout must not collapse the native video volume.
             .frame(depth: 540)
 
-            if !currentCovered, let player, component?.avPlayer === player {
+            if let player, component?.avPlayer === player {
                 controls(for: player)
             }
         }
@@ -215,7 +214,7 @@ struct GallerySpatialVideoView: View {
                 return
             }
             let fitted = fit(entity: entity, content: content, geometry: geometry,
-                             depth: currentCovered ? -2 : 0)
+                             depth: 0)
             if fitted, host.activeSurfaceID == nil {
                 let id = UUID()
                 host.activeSurfaceID = id
