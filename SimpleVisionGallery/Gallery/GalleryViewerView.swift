@@ -76,6 +76,7 @@ struct GalleryViewerWindowRoot: View {
     @State private var moreSessionID: UUID?
     @State private var morePopoverCovered = false
     @State private var pendingDelete: GalleryViewerDeleteTarget?
+    @State private var moveSheetVisible = false
     @State private var moveTarget: GalleryViewerMoveTarget?
     private var paired: Bool { value?.sessionIDs.count == 2 }
     private var paneWidth: CGFloat { paired ? 500 : 700 }
@@ -118,6 +119,7 @@ struct GalleryViewerWindowRoot: View {
                                 session: session,
                                 pendingDelete: $pendingDelete,
                                 moveTarget: $moveTarget,
+                                moveSheetVisible: moveSheetVisible,
                                 moreSessionID: $moreSessionID,
                                 morePopoverCovered: $morePopoverCovered,
                                 moreCovered: moreSessionID != nil || morePopoverCovered,
@@ -203,10 +205,11 @@ struct GalleryViewerWindowRoot: View {
                     }, secondaryButton: .cancel())
             }
         }
-        .sheet(item: $moveTarget) { target in
+        .sheet(item: $moveTarget, onDismiss: { moveSheetVisible = false }) { target in
             GalleryViewerMoveSheet(sessionID: target.sessionID, assetID: target.assetID,
                 filesystemRecordID: target.filesystemRecordID,
                 sourceAlbumID: target.sourceAlbumID)
+                .onAppear { moveSheetVisible = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryViewerAlbumDeleted)) { notification in
             guard let value, let ids = notification.userInfo?["sessionIDs"] as? Set<UUID>,
@@ -312,6 +315,7 @@ private struct GalleryViewerPane: View {
     @ObservedObject var session: GalleryViewerSession
     @Binding var pendingDelete: GalleryViewerDeleteTarget?
     @Binding var moveTarget: GalleryViewerMoveTarget?
+    let moveSheetVisible: Bool
     @Binding var moreSessionID: UUID?
     @Binding var morePopoverCovered: Bool
     let moreCovered: Bool
@@ -458,8 +462,12 @@ private struct GalleryViewerPane: View {
         return media.aspectRatio ?? assetRatio
     }
 
+    private var mutationCovered: Bool {
+        moveTarget != nil || moveSheetVisible || pendingDelete != nil
+    }
+
     private var mediaSurfaceCovered: Bool {
-        moveTarget != nil || pendingDelete != nil || moreCovered
+        mutationCovered || moreCovered
     }
 
     private var verticalClearance: CGFloat {
@@ -614,7 +622,7 @@ private struct GalleryViewerPane: View {
         .onChange(of: loopVideos, initial: true) { _, enabled in
             media.setVideoLooping(enabled)
         }
-        .onChange(of: moveTarget != nil || pendingDelete != nil || moreCovered, initial: true) { _, covered in
+        .onChange(of: mediaSurfaceCovered, initial: true) { _, covered in
             media.setPresentationCovered(covered)
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryFilesystemDidRemoveItems)) { note in
@@ -740,14 +748,27 @@ private struct GalleryViewerPane: View {
 
     @ViewBuilder
     private func mediaStage(height: CGFloat) -> some View {
+        // visionOS composites native media outside SwiftUI z-order. Never mount it under a modal.
+        if mediaSurfaceCovered {
+            // Only More may retain flat context; privacy and mutation covers always stay blank.
+            if GalleryMorePreviewPolicy.canShow(sessionID: session.id, moreSessionID: moreSessionID,
+                previewItemKey: media.menuPreviewKey, currentItemKey: session.currentItem?.cacheKey,
+                privacyCovered: mutationCovered),
+               let preview = media.menuPreview {
+                GalleryViewerMenuPreview(image: preview)
+            } else { Color.black }
+        } else {
+            liveMediaStage(height: height)
+        }
+    }
+
+    private func liveMediaStage(height: CGFloat) -> some View {
         ZStack {
             // Two overlapping RealityViews hide native photos on visionOS.
-            // Unmount the native video surface while confirming so it cannot occlude the alert.
-            if session.currentItem?.mediaType == .video && pendingDelete == nil {
+            if session.currentItem?.mediaType == .video {
                 GallerySpatialVideoView(
                     player: media.isSpatialVideo ? media.player : nil,
                     component: media.isSpatialVideo ? media.spatialVideoComponent : nil,
-                    currentCovered: mediaSurfaceCovered,
                     lookahead: media.spatialVideoLookahead,
                     isCurrentPlayer: media.ownsSpatialVideoSurface,
                     onLookaheadDidAttach: media.spatialVideoLookaheadDidAttach,
@@ -761,7 +782,7 @@ private struct GalleryViewerPane: View {
                     registerHostCleanup: media.registerSpatialVideoHost,
                     unregisterHostCleanup: media.unregisterSpatialVideoHost,
                     initialYawDegrees: Float(backingYaw), initialPitchDegrees: Float(backingPitch))
-                    .allowsHitTesting(!mediaSurfaceCovered && media.isSpatialVideo && media.player != nil)
+                    .allowsHitTesting(media.isSpatialVideo && media.player != nil)
                     .accessibilityHidden(!(media.isSpatialVideo && media.player != nil))
             }
 
@@ -771,15 +792,7 @@ private struct GalleryViewerPane: View {
 
     @ViewBuilder
     private func mediaStageContent(height: CGFloat) -> some View {
-        if moveTarget != nil || pendingDelete != nil || moreCovered {
-            // Only More may retain flat context; privacy and mutation covers always stay blank.
-            if GalleryMorePreviewPolicy.canShow(sessionID: session.id, moreSessionID: moreSessionID,
-                previewItemKey: media.menuPreviewKey, currentItemKey: session.currentItem?.cacheKey,
-                privacyCovered: moveTarget != nil || pendingDelete != nil),
-               let preview = media.menuPreview {
-                GalleryViewerMenuPreview(image: preview)
-            } else { Color.black }
-        } else if session.currentItem == nil {
+        if session.currentItem == nil {
             ContentUnavailableView("No items left", systemImage: "photo",
                 description: Text("Moved items stay in their destination album."))
         } else if let record = session.currentItem?.filesystemRecord, record.mediaKind == .sharpScene {

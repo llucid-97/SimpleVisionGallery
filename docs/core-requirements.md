@@ -37,6 +37,12 @@ For changes affecting loading, playback, preparation or window lifecycle:
 
 The video host stays mounted across consecutive videos and unmounts for images: overlapping native RealityViews hid photos in the generated control, and opacity did not fix it. Preserve photo visibility when changing this arrangement. Actual spatial appearance, memory behavior and headset responsiveness still require the owner's test when affected; Simulator mono results do not establish them.
 
+## Viewer controls stay above media
+
+Move, Delete and More must remove the live media subtree from **both** panes. A paused player, hidden controls, lower depth or SwiftUI z-order alone can leave a native surface in front. Only More may show a flat preview of its own current item. Keep the Move cover until dismissal finishes, preserve playback intent and keep prepared media available.
+
+Run `tests/check_viewer_modal_surfaces.py` through the core suite. When changing viewer presentations or native hosts, also check playing video → Move → Cancel in single and paired views with AVKit and RealityKit. Confirm that both panes clear, the sheet controls are unobstructed and playback returns. Record simulator and physical headset evidence separately.
+
 ## Move feels as immediate as Delete
 
 After choosing a Move destination, capture the exact displayed item and destination, advance at once and keep navigation usable while the move runs. Repeated moves queue without losing or retargeting an item. Hide pending removals in the source playlist/grid and sibling windows. Work runs off the UI thread; library or folder writes and later metadata refreshes must not freeze the next frame.
