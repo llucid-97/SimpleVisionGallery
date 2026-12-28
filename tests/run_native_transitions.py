@@ -28,3 +28,6 @@ for runner in ['run_existing_photos.py','run_functional.py']:
   subprocess.run([sys.executable,str(scratch/'validate_timing.py'),str(scratch/'photos-native-result.json')],check=True)
  snapshot=scratch/'source-snapshot.json'
  if snapshot.exists(): shutil.copy(snapshot,scratch/('source-'+runner+'.json'))
+
+print('RUN viewer menu RPA', flush=True)
+subprocess.run([sys.executable, str(root/'tests/run_viewer_rpa.py')], cwd=root, env=env, check=True)

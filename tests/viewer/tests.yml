@@ -1,0 +1,23 @@
+
+    dependencies:
+      - package: SharpSceneViewer
+        product: SplatCore
+  ViewerTests:
+    type: bundle.ui-testing
+    platform: visionOS
+    sources: [ViewerTests]
+    dependencies:
+      - target: SimpleVisionGallery
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.llucid.viewer-rpa.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: SimpleVisionGallery
+schemes:
+  ViewerRPA:
+    build:
+      targets:
+        SimpleVisionGallery: all
+        ViewerTests: [test]
+    test:
+      targets: [ViewerTests]

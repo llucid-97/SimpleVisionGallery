@@ -62,6 +62,55 @@ struct GalleryViewerMenuPreview: View {
     }
 }
 
+/// One per window. All panes observe the same presenters, including the outgoing
+/// sheet or popover while SwiftUI finishes dismissing it.
+@Observable
+private final class GalleryViewerPresentation {
+    enum Popover: Equatable {
+        case more(UUID), spatial(UUID), scale(UUID)
+    }
+
+    var popover: Popover?
+    var visiblePopover: Popover?
+    var pendingDelete: GalleryViewerDeleteTarget?
+    var moveTarget: GalleryViewerMoveTarget?
+    var moveSheetVisible = false
+
+    var isPresented: Bool {
+        popover != nil || visiblePopover != nil || blocksPreview
+    }
+
+    var blocksPreview: Bool {
+        pendingDelete != nil || moveTarget != nil || moveSheetVisible
+    }
+
+    var moreSessionID: UUID? {
+        if case let .more(owner) = popover { return owner }
+        return nil
+    }
+
+    var isShowingMore: Bool {
+        if case .more = visiblePopover { return true }
+        return moreSessionID != nil
+    }
+}
+
+private extension View {
+    func viewerPopover<Popup: View>(_ id: GalleryViewerPresentation.Popover,
+        in presentation: GalleryViewerPresentation, @ViewBuilder content: @escaping () -> Popup) -> some View {
+        popover(isPresented: Binding(
+            get: { presentation.popover == id },
+            set: { if !$0, presentation.popover == id { presentation.popover = nil } }
+        )) {
+            content()
+                .onAppear { presentation.visiblePopover = id }
+                .onDisappear {
+                    if presentation.visiblePopover == id { presentation.visiblePopover = nil }
+                }
+        }
+    }
+}
+
 struct GalleryViewerWindowRoot: View {
     let value: GalleryViewerWindowValue?
     @ObservedObject private var store = GalleryViewerStore.shared
@@ -73,11 +122,8 @@ struct GalleryViewerWindowRoot: View {
     private var pairedYaw = GalleryViewerPreferences.defaultPairedYaw
     @AppStorage(GalleryViewerPreferences.pairedPitchKey)
     private var pairedPitch = GalleryViewerPreferences.defaultPairedPitch
-    @State private var moreSessionID: UUID?
-    @State private var morePopoverCovered = false
-    @State private var pendingDelete: GalleryViewerDeleteTarget?
-    @State private var moveSheetVisible = false
-    @State private var moveTarget: GalleryViewerMoveTarget?
+    @State private var presentation = GalleryViewerPresentation()
+    @StateObject private var sharing = GalleryShareController()
     private var paired: Bool { value?.sessionIDs.count == 2 }
     private var paneWidth: CGFloat { paired ? 500 : 700 }
     private var minimumMediaHeight: CGFloat { paired ? 450 : 540 }
@@ -117,12 +163,8 @@ struct GalleryViewerWindowRoot: View {
                         if let session = store.session(sessionID) {
                             GalleryViewerPane(
                                 session: session,
-                                pendingDelete: $pendingDelete,
-                                moveTarget: $moveTarget,
-                                moveSheetVisible: moveSheetVisible,
-                                moreSessionID: $moreSessionID,
-                                morePopoverCovered: $morePopoverCovered,
-                                moreCovered: moreSessionID != nil || morePopoverCovered,
+                                presentation: presentation,
+                                sharing: sharing,
                                 width: paneWidth,
                                 minimumMediaHeight: minimumMediaHeight,
                                 backingYaw: value.sessionIDs.count == 2
@@ -181,7 +223,11 @@ struct GalleryViewerWindowRoot: View {
                 unavailableView.frame(width: 500, height: 450)
             }
         }
-        .alert(item: $pendingDelete) { target in
+        .gallerySharing(sharing)
+        .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
+            sharing.tearDown()
+        }
+        .alert(item: $presentation.pendingDelete) { target in
             switch target.item {
             case let .photos(asset):
                 return Alert(title: Text("Delete permanently from Photos?"),
@@ -189,7 +235,7 @@ struct GalleryViewerWindowRoot: View {
                     primaryButton: .destructive(Text("Delete Permanently")) {
                         GalleryDeleteQueue.shared.enqueuePermanentPhotosDelete(asset: asset,
                             sourceAlbumID: target.sourceAlbumID, sessionID: target.sessionID)
-                        pendingDelete = nil
+                        presentation.pendingDelete = nil
                     },
                     secondaryButton: .cancel())
             case let .filesystem(record):
@@ -200,16 +246,16 @@ struct GalleryViewerWindowRoot: View {
                         ? "\(record.filename) will be permanently deleted."
                         : "\(record.filename) will be moved to the app's Recycle Bin."),
                     primaryButton: .destructive(Text(fromRecycleBin ? "Delete Permanently" : "Move to Recycle Bin")) {
-                        pendingDelete = nil
+                        presentation.pendingDelete = nil
                         store.deleteFile(record, permanently: fromRecycleBin)
                     }, secondaryButton: .cancel())
             }
         }
-        .sheet(item: $moveTarget, onDismiss: { moveSheetVisible = false }) { target in
+        .sheet(item: $presentation.moveTarget, onDismiss: { presentation.moveSheetVisible = false }) { target in
             GalleryViewerMoveSheet(sessionID: target.sessionID, assetID: target.assetID,
                 filesystemRecordID: target.filesystemRecordID,
                 sourceAlbumID: target.sourceAlbumID)
-                .onAppear { moveSheetVisible = true }
+                .onAppear { presentation.moveSheetVisible = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: .galleryViewerAlbumDeleted)) { notification in
             guard let value, let ids = notification.userInfo?["sessionIDs"] as? Set<UUID>,
@@ -313,12 +359,8 @@ private extension GalleryViewerStore {
 
 private struct GalleryViewerPane: View {
     @ObservedObject var session: GalleryViewerSession
-    @Binding var pendingDelete: GalleryViewerDeleteTarget?
-    @Binding var moveTarget: GalleryViewerMoveTarget?
-    let moveSheetVisible: Bool
-    @Binding var moreSessionID: UUID?
-    @Binding var morePopoverCovered: Bool
-    let moreCovered: Bool
+    let presentation: GalleryViewerPresentation
+    @ObservedObject var sharing: GalleryShareController
     let width: CGFloat
     let minimumMediaHeight: CGFloat
     let backingYaw: Double
@@ -344,7 +386,6 @@ private struct GalleryViewerPane: View {
     @State private var sharpComparisonKey: GallerySharpComparisonKey?
     @State private var inlineAppleComparison = false
     @State private var actionError: String?
-    @StateObject private var sharing = GalleryShareController()
     @AppStorage(GalleryViewerPreferences.confirmRecycleKey)
     private var confirmMoveToRecycleBin = GalleryViewerPreferences.defaultConfirmRecycle
     @State private var loadedKey: GalleryViewerLoadKey?
@@ -376,7 +417,7 @@ private struct GalleryViewerPane: View {
     }
 
     private var inlinePortalAsset: BakedSharpPortal? {
-        guard experimentalSharpViewerEnabled, !moreCovered,
+        guard experimentalSharpViewerEnabled, !presentation.isShowingMore,
               session.currentItem?.mediaType == .image,
               session.currentItem?.isSharpScene != true else { return nil }
         return sharp.portalAsset(owner: session.id, photoKey: session.currentItem?.cacheKey)
@@ -389,7 +430,7 @@ private struct GalleryViewerPane: View {
 
     private func wantsInlinePortal(for item: GalleryMediaItem) -> Bool {
         !item.isSharpScene && experimentalSharpViewerEnabled && sharpDisplayActive && scenePhase == .active &&
-            !moreCovered && item.mediaType == .image && session.currentItem?.cacheKey == item.cacheKey &&
+            !presentation.isShowingMore && item.mediaType == .image && session.currentItem?.cacheKey == item.cacheKey &&
             sharpERPPhotoKey != item.cacheKey
     }
 
@@ -462,12 +503,8 @@ private struct GalleryViewerPane: View {
         return media.aspectRatio ?? assetRatio
     }
 
-    private var mutationCovered: Bool {
-        moveTarget != nil || moveSheetVisible || pendingDelete != nil
-    }
-
     private var mediaSurfaceCovered: Bool {
-        mutationCovered || moreCovered
+        presentation.isPresented || sharing.isPresenting
     }
 
     private var verticalClearance: CGFloat {
@@ -508,7 +545,6 @@ private struct GalleryViewerPane: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .top)
-        .gallerySharing(sharing)
         .ornament(attachmentAnchor: .scene(ornamentAnchor), contentAlignment: .top) {
             GalleryViewerDock(width: width) {
                 controls
@@ -611,7 +647,7 @@ private struct GalleryViewerPane: View {
             sharp.cancel(owner: session.id, reason: .disappeared)
             loadedKey = nil
             media.cancel()
-            if moveTarget?.sessionID == session.id { moveTarget = nil }
+            if presentation.moveTarget?.sessionID == session.id { presentation.moveTarget = nil }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .background { sharp.backgroundViewer(owner: session.id) }
@@ -635,7 +671,6 @@ private struct GalleryViewerPane: View {
         .onReceive(NotificationCenter.default.publisher(for: .galleryPhotosAccessDidRevoke)) { _ in
             clearSharpComparison()
             sharp.closeInlinePortal(owner: session.id)
-            sharing.tearDown()
         }
         .onChange(of: prefetchKeys) { _, _ in refreshPrefetch() }
         .onChange(of: media.isLoading) { _, loading in
@@ -668,8 +703,8 @@ private struct GalleryViewerPane: View {
             clearSharpComparison()
         }
         .onChange(of: session.currentItem?.localIdentifier) { _, newID in
-            if let target = moveTarget, target.sessionID == session.id,
-               target.assetID != newID { moveTarget = nil }
+            if let target = presentation.moveTarget, target.sessionID == session.id,
+               target.assetID != newID { presentation.moveTarget = nil }
         }
     }
 
@@ -687,34 +722,32 @@ private struct GalleryViewerPane: View {
                 GalleryViewerActionLabel(title: "Albums", symbol: "square.grid.2x2")
             }
             .buttonStyle(.plain)
-            .galleryHoverLabel("Open albums")
+            .help("Open albums")
+            .accessibilityLabel("Open albums")
             .accessibilityIdentifier("gallery-viewer-albums")
             Button {
                 // Raised native media can cover even an ordinary SwiftUI menu.
                 media.setPresentationCovered(true)
-                morePopoverCovered = true
-                moreSessionID = session.id
+                presentation.popover = .more(session.id)
             } label: {
-                Label("More slideshow actions", systemImage: "ellipsis")
+                GalleryViewerActionLabel(title: "More", symbol: "ellipsis")
             }
-            .labelStyle(.iconOnly)
-            .galleryHoverLabel("More")
+            .buttonStyle(.plain)
+            .help("More slideshow actions")
+            .accessibilityLabel("More")
             .accessibilityIdentifier("gallery-viewer-more")
-            .popover(isPresented: Binding(
-                get: { moreSessionID == session.id },
-                set: { if !$0 { moreSessionID = nil } }
-            )) {
+            .viewerPopover(.more(session.id), in: presentation) {
                 VStack(alignment: .leading, spacing: 12) {
                     Button("Shuffle", systemImage: "shuffle") {
                         store.shuffle(session.id)
-                        moreSessionID = nil
+                        presentation.popover = nil
                     }
                     .disabled(session.count < 2)
                     if let record = session.currentItem?.filesystemRecord {
                         GalleryFilesystemInfoButton(record: record)
                     }
                     Button("Share", systemImage: "square.and.arrow.up") {
-                        moreSessionID = nil
+                        presentation.popover = nil
                         if let asset = session.currentAsset { sharing.start(assets: [asset]) }
                     }
                     .disabled(session.currentAsset == nil || sharing.isPreparing)
@@ -722,7 +755,6 @@ private struct GalleryViewerPane: View {
                 .labelStyle(.titleAndIcon)
                 .padding(20)
                 .galleryLightBackdrop(cornerRadius: 24)
-                .onDisappear { morePopoverCovered = false }
             }
             Button(action: duplicate) {
                 GalleryViewerActionLabel(title: "New", symbol: "rectangle.on.rectangle")
@@ -731,7 +763,7 @@ private struct GalleryViewerPane: View {
             .disabled(session.currentItem == nil)
             .buttonStyle(.plain)
             .accessibilityLabel("Open another slideshow")
-            .galleryHoverLabel("Open another slideshow")
+            .help("Open another slideshow")
             .accessibilityIdentifier("gallery-viewer-duplicate")
             Button(action: arrange) {
                 GalleryViewerActionLabel(title: "Pair", symbol: "rectangle.split.2x1")
@@ -740,7 +772,7 @@ private struct GalleryViewerPane: View {
             .disabled(!canArrange)
             .buttonStyle(.plain)
             .accessibilityLabel("Arrange side by side")
-            .galleryHoverLabel("Arrange side by side")
+            .help("Arrange side by side")
             .accessibilityIdentifier("gallery-viewer-arrange")
         }
         .padding(.horizontal, 8)
@@ -751,9 +783,9 @@ private struct GalleryViewerPane: View {
         // visionOS composites native media outside SwiftUI z-order. Never mount it under a modal.
         if mediaSurfaceCovered {
             // Only More may retain flat context; privacy and mutation covers always stay blank.
-            if GalleryMorePreviewPolicy.canShow(sessionID: session.id, moreSessionID: moreSessionID,
+            if GalleryMorePreviewPolicy.canShow(sessionID: session.id, moreSessionID: presentation.moreSessionID,
                 previewItemKey: media.menuPreviewKey, currentItemKey: session.currentItem?.cacheKey,
-                privacyCovered: mutationCovered),
+                privacyCovered: presentation.blocksPreview || sharing.isPresenting),
                let preview = media.menuPreview {
                 GalleryViewerMenuPreview(image: preview)
             } else { Color.black }
@@ -860,7 +892,9 @@ private struct GalleryViewerPane: View {
 
             if session.currentItem?.mediaType == .image, session.currentItem?.isSharpScene != true {
                 if experimentalSharpViewerEnabled {
-                    Button { toggleInlineSharp() } label: {
+                    Button {
+                        if presentation.popover == nil { toggleInlineSharp() }
+                    } label: {
                         let showingSharp = sharpDisplayActive && sharpERPPhotoKey == nil
                         GalleryViewerActionLabel(title: showingSharp ? "Original" : "Spatial Scene",
                             symbol: showingSharp ? "photo" : "cube")
@@ -869,9 +903,22 @@ private struct GalleryViewerPane: View {
                     .accessibilityIdentifier("gallery-viewer-spatial")
                     .accessibilityValue(inlinePortalAsset == nil ? "Original" :
                         (inlineAppleComparison ? "Apple Spatial Scene" : "SHARP Portal"))
-                    .contextMenu {
-                        Button("Normal 2D Spatial Scene (SHARP)") { startSharp(.portal) }
-                        Button("Treat as 180° Equirectangular (ERP)") { startSharp(.immersive, preset: .highPPD) }
+                    .simultaneousGesture(LongPressGesture().onEnded { _ in
+                        presentation.popover = .spatial(session.id)
+                    })
+                    .accessibilityAction(named: "Spatial options") { presentation.popover = .spatial(session.id) }
+                    .viewerPopover(.spatial(session.id), in: presentation) {
+                        VStack(spacing: 12) {
+                            Button("Normal 2D Spatial Scene (SHARP)") {
+                                presentation.popover = nil
+                                startSharp(.portal)
+                            }
+                            Button("Treat as 180° Equirectangular (ERP)") {
+                                presentation.popover = nil
+                                startSharp(.immersive, preset: .highPPD)
+                            }
+                        }
+                        .padding(16)
                     }
                 } else {
                     Button { spatialEnabled.toggle() } label: {
@@ -911,12 +958,12 @@ private struct GalleryViewerPane: View {
                     actionError = nil
                     // Capture playback intent before dismantling the media surface.
                     media.setPresentationCovered(true)
-                    moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: assetID,
+                    presentation.moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: assetID,
                         sourceAlbumID: session.sourceAlbumID)
                 } else if let record = session.currentItem?.filesystemRecord {
                     actionError = nil
                     media.setPresentationCovered(true)
-                    moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: record.id,
+                    presentation.moveTarget = GalleryViewerMoveTarget(sessionID: session.id, assetID: record.id,
                         filesystemRecordID: record.id, sourceAlbumID: session.sourceAlbumID)
                 }
             } label: { Label("Move", systemImage: "arrowshape.turn.up.right") }
@@ -931,13 +978,13 @@ private struct GalleryViewerPane: View {
                         return
                     }
                     media.setPresentationCovered(true)
-                    pendingDelete = GalleryViewerDeleteTarget(item: .filesystem(record), sessionID: session.id)
+                    presentation.pendingDelete = GalleryViewerDeleteTarget(item: .filesystem(record), sessionID: session.id)
                     return
                 }
                 guard let item = session.currentItem, let asset = item.photosAsset else { return }
                 if isInRecycleBin {
                     media.setPresentationCovered(true)
-                    pendingDelete = GalleryViewerDeleteTarget(item: .photos(asset),
+                    presentation.pendingDelete = GalleryViewerDeleteTarget(item: .photos(asset),
                         sessionID: session.id, sourceAlbumID: session.albumID)
                     return
                 }
@@ -989,6 +1036,7 @@ private struct GalleryViewerPane: View {
            let placement = sharp.controls(owner: session.id, photoKey: session.currentItem?.cacheKey) {
             Divider()
             GallerySharpControlBar(
+                sessionID: session.id, presentation: presentation,
                 placement: placement,
                 isComparing: activeSharpComparisonKey != nil,
                 compare: toggleSharpComparison,
@@ -1001,7 +1049,7 @@ private struct GalleryViewerPane: View {
     }
 
     private func startSharp(_ mode: SplatViewingMode, preset: ERP180RigPreset = .standard) {
-        guard let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !moreCovered else { return }
+        guard let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !presentation.isShowingMore else { return }
         clearSharpComparison()
         if mode == .portal {
             sharpERPPhotoKey = nil
@@ -1027,7 +1075,7 @@ private struct GalleryViewerPane: View {
         if activeSharpComparisonKey != nil {
             clearSharpComparison()
         } else if let token = sharp.presentationToken,
-                  let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !moreCovered,
+                  let item = session.currentItem, item.mediaType == .image, !item.isSharpScene, !presentation.isShowingMore,
                   sharp.controls(owner: session.id, photoKey: item.cacheKey) != nil {
             sharpComparisonKey = GallerySharpComparisonKey(presentationToken: token, photoKey: item.cacheKey)
         }
@@ -1043,6 +1091,8 @@ private struct GalleryViewerPane: View {
 }
 
 private struct GallerySharpControlBar: View {
+    let sessionID: UUID
+    let presentation: GalleryViewerPresentation
     let placement: SharpHemispherePresentation
     let isComparing: Bool
     let compare: () -> Void
@@ -1050,7 +1100,6 @@ private struct GallerySharpControlBar: View {
 
     private var scale: Float { placement.scaleMultiplier }
     private var distance: Float { placement.distanceOffsetMeters }
-    @State private var showingScaleOptions = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -1071,7 +1120,7 @@ private struct GallerySharpControlBar: View {
         HStack(spacing: 2) {
             scaleStep("Decrease scale", symbol: "minus", amount: -0.25, atLimit: scale <= 0.25)
             Button {
-                showingScaleOptions.toggle()
+                presentation.popover = .scale(sessionID)
             } label: {
                 Text(scaleTitle(scale))
                     .font(.callout.monospacedDigit())
@@ -1082,7 +1131,7 @@ private struct GallerySharpControlBar: View {
             .accessibilityLabel("Scale")
             .accessibilityValue(scaleTitle(scale))
             .accessibilityIdentifier("gallery-sharp-scale")
-            .popover(isPresented: $showingScaleOptions) {
+            .viewerPopover(.scale(sessionID), in: presentation) {
                 VStack(spacing: 12) {
                     Slider(value: Binding(get: { scale }, set: setScale), in: 0.25...4) {
                         Text("Scale")
@@ -1096,10 +1145,11 @@ private struct GallerySharpControlBar: View {
                         Button("Reset") { resetPlacement() }
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(16)
-                .frame(width: 380)
+                .fixedSize(horizontal: true, vertical: false)
                 .galleryLightBackdrop(cornerRadius: 22)
             }
             scaleStep("Increase scale", symbol: "plus", amount: 0.25, atLimit: scale >= 4)
@@ -1452,7 +1502,9 @@ private struct GalleryNativeVideoPlayer: UIViewControllerRepresentable {
             player.pause()
         }
         coordinator.dismantle()
-        controller.player = nil
+        // AVKit publishes to its own SwiftUI controls when the player is cleared.
+        // The surface is already detached and paused. Finish outside this view update.
+        Task { @MainActor in controller.player = nil }
     }
 
 }
