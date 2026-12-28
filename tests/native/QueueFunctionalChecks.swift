@@ -238,6 +238,16 @@ private func requireQueueProof(_ value: Bool, _ step: String) throws {
                     }
                     queue.enqueueRecycle(item: item, sourceAlbumID: nil, sessionID: first.id)
                     try await waitForQueue()
+                    // The other grid can still be sorting after the queue drains.
+                    // Inspect the first usable snapshot, even if it still has the old fetch.
+                    let start = ContinuousClock.now
+                    let deadline = start + .seconds(10)
+                    report["fresh_viewer_loading_at_drain"] = freshManager.isLoadingAlbum
+                    report["fresh_viewer_sorting_at_drain"] = freshManager.isSortingAssets
+                    while (freshManager.isLoadingAlbum || freshManager.isSortingAssets), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    report["fresh_viewer_wait_ms"] = Int(start.duration(to: ContinuousClock.now) / Duration.milliseconds(1))
                     guard freshManager.viewerSnapshot() != nil else {
                         throw QueueProofFailure.check("fresh_viewer_snapshot_ready")
                     }
