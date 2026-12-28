@@ -9,7 +9,7 @@ import XCTest
         // XCUI's screen can be black on visionOS. Hold the UI for the compositor capture.
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent("\(run).frame")
         try "\(layout)-\(name)".write(to: marker, atomically: true, encoding: .utf8)
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while FileManager.default.fileExists(atPath: marker.path) && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.1)
         }

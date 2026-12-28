@@ -63,7 +63,7 @@ enum GalleryRecycleBin {
             if waiters.isEmpty { moving = false }
             else { waiters.removeFirst().resume() }
         }
-        return try await Task.detached {
+        return try await Task.detached(priority: .userInitiated) {
             try await performMove(assets, from: source, requireUnchangedAssets: requireUnchangedAssets)
         }.value
     }

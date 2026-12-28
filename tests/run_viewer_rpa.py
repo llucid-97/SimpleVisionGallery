@@ -159,13 +159,13 @@ def capture():
     containers = Path.home() / "Library/Developer/CoreSimulator/Devices" / sim / "data/Containers/Data/Application"
     missing = set(frames)
     baseline = {}
-    deadline = time.monotonic() + 900
+    deadline = time.monotonic() + 30 * 60
     with (out / "test.log").open("w") as log:
         process = subprocess.Popen(xcode + ["test-without-building"], stdout=log, stderr=subprocess.STDOUT)
         try:
             while process.poll() is None:
                 if time.monotonic() > deadline:
-                    raise TimeoutError("Viewer RPA exceeded 15 minutes")
+                    raise TimeoutError("Viewer RPA exceeded 30 minutes")
                 for marker in containers.glob(f"*/tmp/{out.name}.frame"):
                     name = marker.read_text()
                     layout, step = frames[name]
@@ -191,8 +191,10 @@ def capture():
                         if states == expected or time.monotonic() >= until:
                             break
                         time.sleep(0.1)
+                    # simctl can still be finishing after the PNG appears. Require a clean
+                    # exit before releasing XCTest, within its 60-second capture handshake.
                     subprocess.run(["xcrun", "simctl", "io", sim, "screenshot", out / (name + ".png")],
-                                   check=True, capture_output=True, timeout=10)
+                                   check=True, timeout=45)
                     print(f"Captured {name} with stages {states}", flush=True)
                     if states != expected:
                         raise RuntimeError(f"{name}: expected {expected}, observed {states}")
