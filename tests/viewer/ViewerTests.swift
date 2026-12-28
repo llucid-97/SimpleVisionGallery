@@ -25,6 +25,12 @@ import XCTest
         app.buttons.matching(identifier: id).firstMatch
     }
 
+    func tapAlert(_ label: String) {
+        let control = app.alerts.firstMatch.buttons[label]
+        ready(control)
+        control.tap()
+    }
+
     func tap(_ id: String) {
         let control = button(id)
         ready(control)
@@ -73,11 +79,17 @@ import XCTest
         ready(button("gallery-viewer-recycle"))
         try checkpoint("after-move")
         tap("gallery-viewer-recycle")
-        ready(button("Move to Recycle Bin"))
+        ready(app.alerts.firstMatch.buttons["Move to Recycle Bin"])
         try checkpoint("delete")
-        tap("Cancel")
+        tapAlert("Cancel")
         ready(button("gallery-viewer-recycle"))
         try checkpoint("after-delete")
+        tap("gallery-viewer-recycle")
+        ready(app.alerts.firstMatch.buttons["Move to Recycle Bin"])
+        try checkpoint("confirm")
+        tapAlert("Move to Recycle Bin")
+        ready(button("gallery-viewer-recycle"))
+        try checkpoint("after-confirm")
     }
 
     func testFilesBin() throws { try permanent("files-bin", []) }
@@ -88,11 +100,17 @@ import XCTest
         ready(button("gallery-viewer-recycle"))
         try checkpoint("baseline")
         tap("gallery-viewer-recycle")
-        ready(button("Delete Permanently"))
+        ready(app.alerts.firstMatch.buttons["Delete Permanently"])
         try checkpoint("permanent")
-        tap("Cancel")
+        tapAlert("Cancel")
         ready(button("gallery-viewer-recycle"))
         try checkpoint("after-permanent")
+        tap("gallery-viewer-recycle")
+        ready(app.alerts.firstMatch.buttons["Delete Permanently"])
+        try checkpoint("confirm-permanent")
+        tapAlert("Delete Permanently")
+        ready(button("gallery-viewer-recycle"))
+        try checkpoint("after-confirm")
     }
 
     func testSharp() throws {
@@ -116,7 +134,7 @@ import XCTest
         tap("Reset")
         XCTAssertEqual(app.sliders.firstMatch.value as? String, "1.0×")
         app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.5)).tap()
-        XCTAssertTrue(button("Reset").waitForNonExistence(timeout: 5),app.debugDescription)
+        XCTAssertTrue(button("Reset").waitForNonExistence(timeout: 5), app.debugDescription)
         try checkpoint("after-scale")
     }
 

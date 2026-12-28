@@ -1502,7 +1502,9 @@ private struct GalleryNativeVideoPlayer: UIViewControllerRepresentable {
             player.pause()
         }
         coordinator.dismantle()
-        controller.player = nil
+        // AVKit publishes to its own SwiftUI controls when the player is cleared.
+        // The surface is already detached and paused. Finish outside this view update.
+        Task { @MainActor in controller.player = nil }
     }
 
 }

@@ -81,6 +81,22 @@ def build():
                     await traceStage(media, session: session)
                 }
 """)
+
+    # Replace both storage boundaries in the generated app. Real alert actions
+    # dispatch their original arguments, but cannot touch Files or delete Photos.
+    def intercept(file, signature, action):
+        source = (app / "Gallery" / file).read_text()
+        start = source.index(signature) + len(signature)
+        end = source.index("\n    }", start)
+        edit(file, signature + source[start:end], signature + "\n        ViewerRPADeleteIntent.record(" + action + ")")
+
+    intercept("GalleryViewerView.swift",
+              "    func deleteFile(_ record: GalleryFilesystemMediaRecord, permanently: Bool) {",
+              'permanently ? "file-permanent" : "file-recycle", record.id')
+    intercept("GalleryDeleteQueue.swift",
+              "    func enqueuePermanentPhotosDelete(asset: PHAsset, sourceAlbumID: String?, sessionID: UUID? = nil) {",
+              '"photos-permanent", asset.localIdentifier')
+
     edit("GalleryView.swift", "                var files: [URL] = []\n                for asset in assets {",
          """                if ProcessInfo.processInfo.arguments.contains("-slow-share") {
                     try await Task.sleep(for: .seconds(30))
@@ -119,16 +135,19 @@ def build():
 
 
 # Each case must render every named checkpoint. XCTest independently checks hit targets and results.
-menus = "baseline more info after-more move after-move delete after-delete"
+menus = "baseline more info after-more move after-move delete after-delete confirm after-confirm"
 cases = {
     "single-avkit": menus, "paired-avkit": menus, "single-reality": menus, "paired-reality": menus,
-    "files-bin": "baseline permanent after-permanent", "photos-bin": "baseline permanent after-permanent",
+    "files-bin": "baseline permanent after-permanent confirm-permanent after-confirm",
+    "photos-bin": "baseline permanent after-permanent confirm-permanent after-confirm",
     "photos": "baseline more share after-share", "cancel": "baseline preparing share-error after-share-error",
     "sharp": "baseline spatial after-spatial scale after-scale",
 }
 labels = {
     "more": ["Shuffle"], "info": ["File Info", "Done", "Dimensions"], "move": ["Move Item", "Copy", "Cancel"],
     "delete": ["Move to Recycle Bin", "Cancel"], "permanent": ["Delete Permanently", "Cancel"],
+    "confirm": ["Move to Recycle Bin", "Cancel"],
+    "confirm-permanent": ["Delete Permanently", "Cancel"],
     "spatial": ["Spatial Scene", "Equirectangular"], "scale": ["Reset", "1.5"],
     "share": ["Save Video", "Save to Files"], "preparing": ["Preparing original files", "Cancel"],
     "share-error": ["Sharing was cancelled", "OK"],
@@ -181,6 +200,20 @@ def capture():
                         baseline[layout] = set(mounted)
                     elif live and set(mounted) != baseline[layout]:
                         raise RuntimeError(f"{name}: viewer did not return to the original items")
+                    intents = list(containers.glob(f"*/tmp/{out.name}-{layout}.*.intent"))
+                    if step != "after-confirm" and intents:
+                        raise RuntimeError(f"{name}: unconfirmed delete {intents[0].read_text()!r}")
+                    if step == "after-confirm":
+                        targets = list(containers.glob(f"*/tmp/{out.name}-{layout}.target"))
+                        expected_action = ("photos-permanent" if layout == "photos-bin" else
+                                           "file-permanent" if layout == "files-bin" else "file-recycle")
+                        if len(intents) != 1 or len(targets) != 1:
+                            raise RuntimeError(f"{name}: missing or duplicate intent/item record")
+                        expected_id = targets[0].read_text()
+                        actual = intents[0].read_text()
+                        if actual != f"{expected_action}\t{expected_id}":
+                            raise RuntimeError(f"{name}: expected one {expected_action} for {expected_id}, got {actual}")
+                        print(f"Verified {layout}: one {expected_action} for the first pane item", flush=True)
                     missing.remove(name)
                     marker.unlink()
                 time.sleep(0.1)

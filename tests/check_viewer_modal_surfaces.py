@@ -83,7 +83,7 @@ runner = ast.parse((rpa / "run_viewer_rpa.py").read_text())
 labels = next(ast.literal_eval(node.value) for node in runner.body
               if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "labels")
 checkpoints = set(re.findall(r'\btry checkpoint\("([^"]+)"\)', tests))
-for route in {*routes.values(), "preparing", "permanent"}:
+for route in {*routes.values(), "preparing", "permanent", "confirm", "confirm-permanent"}:
     if route not in checkpoints or not labels.get(route):
         raise SystemExit(f"Missing viewer RPA interaction or screen labels for {route}")
 

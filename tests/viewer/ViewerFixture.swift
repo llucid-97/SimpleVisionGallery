@@ -44,8 +44,22 @@ struct ViewerFixture: View {
             }
             var ids = [store.fixtureSession(still: still, photos: photos)]
             if args.contains("-pair") { ids.append(store.fixtureSession()) }
+            // The UI test uses the first matching control, in the first pane.
+            let target = store.session(ids[0])!.currentItem!.localIdentifier
+            let test = ProcessInfo.processInfo.environment["GALLERY_RPA_CASE"]!
+            try! target.write(to: FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(test).target"), atomically: true, encoding: .utf8)
             value = GalleryViewerWindowValue(id: UUID(), sessionIDs: ids)
         }
+    }
+}
+
+enum ViewerRPADeleteIntent {
+    static func record(_ action: String, _ identifier: String) {
+        let test = ProcessInfo.processInfo.environment["GALLERY_RPA_CASE"]!
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "\(test).\(UUID().uuidString).intent")
+        try! "\(action)\t\(identifier)".write(to: url, atomically: true, encoding: .utf8)
     }
 }
 
@@ -74,8 +88,9 @@ struct ViewerFixture: View {
 extension GalleryViewerStore {
     func fixtureSession(still: Bool = false, photos: PHFetchResult<PHAsset>? = nil) -> UUID {
         let url = Bundle.main.url(forResource: "fixture", withExtension: still ? "png" : "mp4")!
+        let albumID = UUID()
         let records = (0..<3).map { i in
-            GalleryFilesystemMediaRecord(id: "filesystem.rpa.\(i)", albumID: UUID(), fileURL: url,
+            GalleryFilesystemMediaRecord(id: "filesystem.rpa.\(albumID).\(i)", albumID: albumID, fileURL: url,
                 filename: still ? "Photo-\(i).png" : "Video-\(i).mp4", mediaKind: still ? .photo : .video,
                 creationDate: Date(), modificationDate: Date(), fileSize: 1000, pixelWidth: 960,
                 pixelHeight: 540, duration: still ? nil : 60, relativePath: url.lastPathComponent)
