@@ -235,26 +235,43 @@ private nonisolated enum PhotoDeleteError: LocalizedError, Sendable {
     }
 }
 
-/// Resolve and change a captured Photos item in one transaction to preserve its source membership on failure.
+/// Grid selections and individual viewer commands use one atomic album change.
 nonisolated enum GalleryQueuedPhotoMove {
     struct Result: Sendable { let destinationID: String? }
 
-    /// Revalidate the captured asset and destination at commit time so later UI navigation cannot retarget the move.
     static func execute(_ request: GalleryDeleteRequest) async throws -> Result {
         guard case .photos(let id, let sourceID) = request.target else { throw PhotoMoveError.unavailable }
+        return try await execute(assetIDs: [id], sourceID: sourceID, action: request.action)
+    }
+
+    static func execute(assetIDs: [String], sourceID: String?, action: GalleryDeleteAction) async throws -> Result {
+        guard !assetIDs.isEmpty, Set(assetIDs).count == assetIDs.count else { throw PhotoMoveError.unavailable }
         let destinationID: String?
         let createName: String?
-        switch request.action {
-        case .moveToPhotos(let target, let name): destinationID = target; createName = name
+        switch action {
+        case .moveToPhotos(let target, let name):
+            destinationID = target
+            createName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         case .removeFromAlbum: destinationID = nil; createName = nil
         default: throw PhotoMoveError.unavailable
         }
         var staged = false
         var resultDestination: String?
         var preparationError: Error?
-        // Validate and stage both album changes together so a stale source cannot lose the asset.
+        // Validate every selected item before staging either side of the move.
         try await PHPhotoLibrary.shared().performChanges {
-            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
+            guard fetched.count == assetIDs.count else {
+                preparationError = PhotoMoveError.unavailable; return
+            }
+            // PhotoKit does not promise to return assets in selection order.
+            var assetsByID: [String: PHAsset] = [:]
+            for index in 0..<fetched.count {
+                let asset = fetched.object(at: index)
+                assetsByID[asset.localIdentifier] = asset
+            }
+            let assets = assetIDs.compactMap { assetsByID[$0] }
+            guard assets.count == assetIDs.count else {
                 preparationError = PhotoMoveError.unavailable; return
             }
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -262,8 +279,11 @@ nonisolated enum GalleryQueuedPhotoMove {
             let source: PHAssetCollection?
             if let sourceID {
                 guard let found = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [sourceID], options: nil).firstObject,
-                      found.canPerform(.removeContent),
-                      PHAsset.fetchAssets(in: found, options: nil).index(of: asset) != NSNotFound else {
+                      found.canPerform(.removeContent) else {
+                    preparationError = PhotoMoveError.sourceUnavailable; return
+                }
+                let sourceAssets = PHAsset.fetchAssets(in: found, options: nil)
+                guard assets.allSatisfy({ sourceAssets.index(of: $0) != NSNotFound }) else {
                     preparationError = PhotoMoveError.sourceUnavailable; return
                 }
                 source = found
@@ -283,10 +303,10 @@ nonisolated enum GalleryQueuedPhotoMove {
             } else if let createName, !createName.isEmpty, !GalleryRecycleBin.isRecycleBinTitle(createName) {
                 let change = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: createName)
                 destinationChange = change; resultDestination = change.placeholderForCreatedAssetCollection.localIdentifier
-            } else if request.action == .removeFromAlbum, source != nil { destinationChange = nil }
+            } else if action == .removeFromAlbum, source != nil { destinationChange = nil }
             else { preparationError = PhotoMoveError.destinationUnavailable; return }
-            destinationChange?.addAssets([asset] as NSArray)
-            sourceChange?.removeAssets([asset] as NSArray)
+            destinationChange?.addAssets(assets as NSArray)
+            sourceChange?.removeAssets(assets as NSArray)
             staged = true
         }
         if let preparationError { throw preparationError }

@@ -1734,162 +1734,83 @@ final class GalleryManager: NSObject, ObservableObject, PHPhotoLibraryChangeObse
         }
     }
 
-    func moveSelection(to destinationAlbum: GalleryAlbum) async {
-        guard let sourceAlbum = selectedAlbum else { return }
-        guard destinationAlbum.id != sourceAlbum.id else {
-            showToast(.warning, "Choose a different destination album.")
-            return
+    /// Use the source and items captured when the user chose the destination.
+    func movePhotos(_ assets: [PHAsset], from source: GalleryAlbum, to destination: GalleryMoveDestination) async {
+        let count = "\(assets.count) item\(assets.count == 1 ? "" : "s")"
+        let action: GalleryDeleteAction
+        let progress: String
+        let success: String
+        switch destination {
+        case .existing(let album):
+            guard album.id != source.id else {
+                showToast(.warning, "Choose a different destination album.")
+                return
+            }
+            guard let collection = album.collection, album.virtualScope == nil, collection.canPerform(.addContent) else {
+                handleOperationError(GalleryOperationError.destinationAlbumNotEditable(album.title), fallback: "Move failed")
+                return
+            }
+            action = .moveToPhotos(destinationID: collection.localIdentifier, newName: nil)
+            progress = "Moving \(count)..."
+            success = "Moved \(count)"
+        case .create(let name):
+            guard !name.isEmpty else {
+                showToast(.warning, "Name the new album first.")
+                return
+            }
+            guard !GalleryRecycleBin.isRecycleBinTitle(name) else {
+                showToast(.warning, "Recycle Bin is reserved. Choose another album name.")
+                return
+            }
+            action = .moveToPhotos(destinationID: nil, newName: name)
+            progress = "Creating \(name)..."
+            success = "Moved \(count) to \(name)"
         }
-
         do {
-            let assets = try selectedAssets()
-            guard let destination = destinationAlbum.collection,
-                  destinationAlbum.virtualScope == nil,
-                  destination.canPerform(.addContent) else {
-                throw GalleryOperationError.destinationAlbumNotEditable(destinationAlbum.title)
-            }
-            let source = sourceAlbum.collection
-            let sourceIsVirtual = sourceAlbum.virtualScope != nil
-            guard sourceIsVirtual || source?.canPerform(.removeContent) == true else {
-                throw GalleryOperationError.sourceAlbumNotEditable(sourceAlbum.title)
-            }
-            try await runOperation(message: "Moving \(assets.count) item\(assets.count == 1 ? "" : "s")...") {
-                var didStageChange = false
-                try await PHPhotoLibrary.shared().performChanges {
-                    let sourceRequest = source.flatMap { PHAssetCollectionChangeRequest(for: $0) }
-                    guard source == nil || sourceRequest != nil,
-                          let destinationRequest = PHAssetCollectionChangeRequest(for: destination) else { return }
-                    destinationRequest.addAssets(assets as NSFastEnumeration)
-                    sourceRequest?.removeAssets(assets as NSFastEnumeration)
-                    didStageChange = true
-                }
-
-                guard didStageChange else {
-                    throw GalleryOperationError.changeRequestUnavailable
-                }
-                GalleryVirtualLibraryIndex.shared.applyLocalMembershipDelta(
-                    assetIDs: Set(assets.map(\.localIdentifier)),
-                    addedAlbumID: destination.localIdentifier,
-                    removedAlbumID: sourceIsVirtual ? nil : source?.localIdentifier
-                )
-                #if os(visionOS)
-                if !sourceIsVirtual { GalleryViewerStore.shared.removeFromAlbum(sourceAlbum.id, assets: assets) }
-                GalleryViewerStore.shared.synchronizeVirtualMembershipAfterMutation(
-                    assets: assets,
-                    addedToAlbum: true,
-                    recycling: GalleryRecycleBin.isRecycleBin(destinationAlbum),
-                    removedFromSource: !sourceIsVirtual
-                )
-                #endif
-            }
-            GalleryMoveHistory.shared.recordSuccessfulMove(to: destinationAlbum.id)
-            showToast(.success, "Moved \(assets.count) item\(assets.count == 1 ? "" : "s")")
+            try await changeMembership(of: assets, from: source, action: action, message: progress)
+            showToast(.success, success)
         } catch {
             handleOperationError(error, fallback: "Move failed")
         }
     }
 
-    func moveSelectionToNewAlbum(named albumName: String) async {
-        let trimmedName = albumName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else {
-            showToast(.warning, "Name the new album first.")
-            return
-        }
-        guard !GalleryRecycleBin.isRecycleBinTitle(trimmedName) else {
-            showToast(.warning, "Recycle Bin is reserved. Choose another album name.")
-            return
-        }
-        guard let sourceAlbum = selectedAlbum else { return }
-
-        do {
-            let assets = try selectedAssets()
-            let source = sourceAlbum.collection
-            let sourceIsVirtual = sourceAlbum.virtualScope != nil
-            guard sourceIsVirtual || source?.canPerform(.removeContent) == true else {
-                throw GalleryOperationError.sourceAlbumNotEditable(sourceAlbum.title)
-            }
-            var placeholderIdentifier: String?
-            try await runOperation(message: "Creating \(trimmedName)...") {
-                var didStageChange = false
-                try await PHPhotoLibrary.shared().performChanges {
-                    let sourceRequest = source.flatMap { PHAssetCollectionChangeRequest(for: $0) }
-                    guard source == nil || sourceRequest != nil else { return }
-                    let createRequest = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: trimmedName)
-                    createRequest.addAssets(assets as NSFastEnumeration)
-                    placeholderIdentifier = createRequest.placeholderForCreatedAssetCollection.localIdentifier
-                    sourceRequest?.removeAssets(assets as NSFastEnumeration)
-                    didStageChange = true
-                }
-
-                guard didStageChange, placeholderIdentifier != nil else {
-                    throw GalleryOperationError.albumCreationFailed
-                }
-                GalleryVirtualLibraryIndex.shared.applyLocalMembershipDelta(
-                    assetIDs: Set(assets.map(\.localIdentifier)),
-                    addedAlbumID: placeholderIdentifier,
-                    removedAlbumID: sourceIsVirtual ? nil : source?.localIdentifier
-                )
-                #if os(visionOS)
-                if !sourceIsVirtual { GalleryViewerStore.shared.removeFromAlbum(sourceAlbum.id, assets: assets) }
-                GalleryViewerStore.shared.synchronizeVirtualMembershipAfterMutation(
-                    assets: assets, addedToAlbum: true, recycling: false, removedFromSource: !sourceIsVirtual
-                )
-                #endif
-            }
-            if let placeholderIdentifier {
-                GalleryMoveHistory.shared.recordSuccessfulMove(to: placeholderIdentifier)
-            }
-            showToast(.success, "Moved \(assets.count) item\(assets.count == 1 ? "" : "s") to \(trimmedName)")
-        } catch {
-            handleOperationError(error, fallback: "Move failed")
-        }
-    }
-
-    func removeSelectionFromCurrentAlbum() async {
-        guard let selectedAlbum else {
-            showToast(.warning, "Choose an album first.")
-            return
-        }
-        guard !isRecycleBin(album: selectedAlbum) else {
-            showToast(.warning, "Use Delete Permanently inside Recycle Bin.")
-            return
-        }
-        _ = await recycleSelection()
-    }
-
-    /// Removes selected assets from the current real album while leaving them in Photos.
-    func removeSelectionFromAlbum() async {
-        guard let album = selectedAlbum, album.virtualScope == nil,
-              let collection = album.collection else {
+    /// Capture before dismissal, just as for Move. Removing keeps the originals in Photos.
+    func removeSelectionFromAlbum() {
+        guard let album = selectedAlbum, album.virtualScope == nil, album.collection != nil else {
             showToast(.warning, "Choose a real album first.")
             return
         }
-        do {
-            let assets = try selectedAssets()
-            guard collection.canPerform(.removeContent) else {
-                throw GalleryOperationError.sourceAlbumNotEditable(album.title)
+        let assets: [PHAsset]
+        do { assets = try selectedAssets() }
+        catch { handleOperationError(error, fallback: "Remove failed"); return }
+        Task {
+            do {
+                try await changeMembership(of: assets, from: album, action: .removeFromAlbum,
+                    message: "Removing \(assets.count) item\(assets.count == 1 ? "" : "s") from \(album.title)...")
+            } catch {
+                handleOperationError(error, fallback: "Remove failed")
             }
-            try await runOperation(message: "Removing \(assets.count) item\(assets.count == 1 ? "" : "s") from \(album.title)...") {
-                var staged = false
-                try await PHPhotoLibrary.shared().performChanges {
-                    guard let request = PHAssetCollectionChangeRequest(for: collection) else { return }
-                    request.removeAssets(assets as NSFastEnumeration)
-                    staged = true
-                }
-                guard staged else { throw GalleryOperationError.changeRequestUnavailable }
-                GalleryVirtualLibraryIndex.shared.applyLocalMembershipDelta(
-                    assetIDs: Set(assets.map(\.localIdentifier)), removedAlbumID: collection.localIdentifier
-                )
-                #if os(visionOS)
-                GalleryViewerStore.shared.removeFromAlbum(collection.localIdentifier, assets: assets)
-                GalleryViewerStore.shared.synchronizeVirtualMembershipAfterMutation(
-                    assets: assets, addedToAlbum: false,
-                    recycling: false, removedFromSource: true
-                )
-                #endif
-            }
-        } catch {
-            handleOperationError(error, fallback: "Remove failed")
+        }
+    }
+
+    private func changeMembership(of assets: [PHAsset], from album: GalleryAlbum,
+                                  action: GalleryDeleteAction, message: String) async throws {
+        let source = album.virtualScope == nil ? album.collection : nil
+        guard album.virtualScope != nil || source?.canPerform(.removeContent) == true else {
+            throw GalleryOperationError.sourceAlbumNotEditable(album.title)
+        }
+        let ids = assets.map(\.localIdentifier)
+        try await runOperation(message: message) {
+            let result = try await GalleryQueuedPhotoMove.execute(
+                assetIDs: ids, sourceID: source?.localIdentifier, action: action)
+            GalleryVirtualLibraryIndex.shared.applyLocalMembershipDelta(
+                assetIDs: Set(ids), addedAlbumID: result.destinationID, removedAlbumID: source?.localIdentifier)
+            #if os(visionOS)
+            if let source { GalleryViewerStore.shared.removeFromAlbum(source.localIdentifier, assets: assets) }
+            GalleryViewerStore.shared.synchronizeVirtualMembershipAfterMutation(
+                assets: assets, addedToAlbum: result.destinationID != nil, recycling: false, removedFromSource: source != nil)
+            #endif
+            if let id = result.destinationID { GalleryMoveHistory.shared.recordSuccessfulMove(to: id) }
         }
     }
 
@@ -3034,7 +2955,6 @@ private enum GalleryOperationError: LocalizedError {
     case noAlbumSelected
     case noSelection
     case containsFilesystemItems
-    case albumCreationFailed
     case sourceAlbumNotEditable(String)
     case destinationAlbumNotEditable(String)
     case albumNotRenamable(String)
@@ -3055,8 +2975,6 @@ private enum GalleryOperationError: LocalizedError {
             return "Select at least one item first."
         case .containsFilesystemItems:
             return "This action works on Photos items. Use Move or Copy to transfer folder items."
-        case .albumCreationFailed:
-            return "Photos could not create that album."
         case .sourceAlbumNotEditable(let title):
             return "Photos does not allow removing items from \(title)."
         case .destinationAlbumNotEditable(let title):

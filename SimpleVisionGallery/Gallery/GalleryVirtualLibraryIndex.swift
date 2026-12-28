@@ -24,11 +24,6 @@ nonisolated enum GalleryVirtualMediaFilter: String, Sendable {
     case videos
 }
 
-nonisolated struct GalleryVirtualMediaCounts: Sendable {
-    let photos: Int
-    let videos: Int
-}
-
 nonisolated private struct GalleryVirtualSnapshotKey: Hashable, Sendable {
     let scope: GalleryVirtualScope
     let mediaFilter: GalleryVirtualMediaFilter
@@ -132,11 +127,6 @@ final class GalleryVirtualLibraryIndex: NSObject, ObservableObject, PHPhotoLibra
         guard hasState else { return }
         isRebuilding = false
         reset()
-    }
-
-    func mediaCounts(for scope: GalleryVirtualScope) -> GalleryVirtualMediaCounts {
-        let snapshot = snapshots[GalleryVirtualSnapshotKey(scope: scope, mediaFilter: .all)]
-        return GalleryVirtualMediaCounts(photos: snapshot?.photoCount ?? 0, videos: snapshot?.videoCount ?? 0)
     }
 
     /// Forget all Photos-backed data immediately when access is narrowed or revoked.
