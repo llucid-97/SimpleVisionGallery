@@ -2131,6 +2131,8 @@ private struct GallerySharePayload: Identifiable {
 @MainActor
 final class GalleryShareController: ObservableObject {
     @Published fileprivate var payload: GallerySharePayload?
+    @Published fileprivate var activityVisible = false
+    var isPresenting: Bool { isPreparing || payload != nil || activityVisible || error != nil }
     @Published var error: String?
     @Published private(set) var isPreparing = false
     @Published private(set) var isCancelling = false
@@ -2224,13 +2226,17 @@ private struct GallerySharingModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onDisappear { sharing.tearDown() }
-            .sheet(item: $sharing.payload, onDismiss: { sharing.finish() }) { payload in
+            .sheet(item: $sharing.payload, onDismiss: {
+                sharing.activityVisible = false
+                sharing.finish()
+            }) { payload in
                 GalleryActivitySheet(files: payload.files) { error in
                     Task { @MainActor in
                         sharing.finish()
                         if let error { sharing.error = "Sharing failed: \(error.localizedDescription)" }
                     }
                 }
+                .onAppear { sharing.activityVisible = true }
             }
             .overlay {
                 if sharing.isPreparing {

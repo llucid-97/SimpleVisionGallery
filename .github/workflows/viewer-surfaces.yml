@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  statuses: read
 
 jobs:
   viewer-surfaces:
@@ -18,3 +20,20 @@ jobs:
           persist-credentials: false
       - name: Verify that viewer menus exclude native media
         run: python3 tests/check_viewer_modal_surfaces.py
+      - name: Require simulator evidence for changes to Gallery
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+          if ! grep -Eq '^(SimpleVisionGallery/|SimpleVisionGallery\.xcodeproj/|project\.yml$|tests/(viewer/|run_viewer_rpa|check_viewer_modal_surfaces|run_native_transitions|native/project))' <<<"$files"; then
+            exit 0
+          fi
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" \
+            --jq '.statuses[] | select(.context == "gallery/viewer-rpa") | .state')
+          if [[ "$state" != success ]]; then
+            echo "::error::Missing viewer RPA on $HEAD_SHA. See tests/native/README.md to run, publish and rerun this check."
+            exit 1
+          fi

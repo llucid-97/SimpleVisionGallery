@@ -39,9 +39,9 @@ The video host stays mounted across consecutive videos and unmounts for images: 
 
 ## Viewer controls stay above media
 
-Move, Delete and More must remove the live media subtree from **both** panes. A paused player, hidden controls, lower depth or SwiftUI z-order alone can leave a native surface in front. Only More may show a flat preview of its own current item. Keep the Move cover until dismissal finishes, preserve playback intent and keep prepared media available.
+Every Gallery menu in a viewer window must stay visible and accept taps while media is playing. Cover the live media in **both** panes for the whole presentation, including nested screens and dismissal. Pausing a player or raising the SwiftUI layer can still leave a native surface in front. Only More may show a flat preview of its own current item. Keep the original items, playback intent and prepared media.
 
-Run `tests/check_viewer_modal_surfaces.py` through the core suite. When changing viewer presentations or native hosts, also check playing video → Move → Cancel in single and paired views with AVKit and RealityKit. Confirm that both panes clear, the sheet controls are unobstructed and playback returns. Record simulator and physical headset evidence separately.
+The core suite checks the viewer state and presenter inventory. The [native RPA suite](../tests/native/README.md) taps the real controls and checks the composed image on a visionOS simulator. A new presenter needs a user action, a visible control, an expected effect and a return check. Run this suite on the exact change before sending a build to the headset. Keep simulator and physical headset evidence separate.
 
 ## Move feels as immediate as Delete
 
@@ -132,7 +132,10 @@ Maintain a code-backed inventory of the implicit loading states and every reacha
 | Ready → Next/Previous, wrap, shuffle or sort | Correct item, warm reuse, no stale completion replacing the current surface. |
 | Preparing → foreground promotion → rapid next/cancel | Join wanted work; cancel only work with no consumers; foreground is not starved. |
 | One window → two windows → close/background/resume either | Shared request remains live for remaining consumers; fair budgets recover; resumed demand runs. |
-| Show/dismiss More, Move or Settings; toggle Original/Scene | Covering a surface does not kill preparation; scene/original identity stays correct. |
+| Playing video → More → Info, Shuffle or Share | More opens from the three dots. File Info, Share, preparation, cancellation and errors stay above both panes. |
+| Playing video → Move or Delete → Cancel | Copy changes the sheet title. Recycle and both permanent deletion alerts remain usable. Cancel returns to the same items and playback. |
+| Photo beside video → hold Spatial Scene or open Scale | Both choices and scale presets are legible and respond. Closing restores the photo and playing video. |
+| Show or dismiss Settings, toggle Original/Scene | Preparation and scene identity stay correct. |
 | Experimental SHARP off → on → off | SHARP intent defaults on in a new viewer when the experiment is enabled. Turning it off clears that intent and restores the prior Apple Spatial Scene preference and lookahead. |
 | SHARP tap → show or close inline | Use the baked layers in a rounded RealityView portal inside the photo window. Check the center stays sharp and leaning sideways reveals blurred edge colors. Original releases the live presentation. Compare Apple keeps the same photo and returns to the baked portal. |
 | ERP menu → generate → open → close or retry | After model unload, bake all ERP splats into five depth-layered faces with a 2048 px front face. Show the unmasked hemisphere in a RealityView inside the ImmersiveSpace. Drop all faces on dismissal, access loss or upload failure. Run seven 90° depth-only crops before the 19 high_ppd crops at 48°. Show the opaque source photo behind the front hemisphere when available. Check room passthrough behind the viewer and playback of older archives without a backdrop. Cache at most two ERP scenes within 1 GiB total, keyed by preset. The prior session stops and drains before the next model load. Speculative media work pauses during SHARP and resumes on dismissal. The model unloads before rendering, and ERP removes its crop spool after merging. |
@@ -155,7 +158,7 @@ At minimum, run sequential and shuffled playlists, 1k and 10k folder files, a la
 ## Release checklist
 
 - Run `python3 tests/run_core_checks.py` through the shared compute queue and the relevant native build on the final integrated revision.
-- Run generated Simulator transition checks for changed loading, queue, storage or window behavior; shut down the owned Simulator afterward.
+- Run the generated simulator transitions, including viewer RPA, for app changes. Shut down the owned simulator afterward.
 - Review the four requirements above, with a result and evidence for each. An untested path or known failure must be visible in the handoff.
 - Check that tests fail for the regression they guard, cover failure/cancel/access loss and verify IDs rather than counts alone.
 - Check logs and fixtures for privacy. Never inspect the owner's headset without permission for that occasion.
