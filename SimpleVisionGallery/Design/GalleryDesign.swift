@@ -18,13 +18,9 @@ enum LensLabTheme {
     static let mutedInk = Color.white.opacity(0.76)
     static let card = Color(red: 0.105, green: 0.115, blue: 0.122)
     static var primaryButtonInk: Color { GalleryAppearance.accentForeground }
-    static let secondaryButtonSurface = Color.white.opacity(0.10)
     static let cardLine = Color.white.opacity(0.16)
 
-    static let shellWarm = Color(red: 181 / 255, green: 172 / 255, blue: 157 / 255)
     static let shellShadow = Color(red: 88 / 255, green: 78 / 255, blue: 65 / 255)
-    static let sidebarTop = Color(red: 64 / 255, green: 61 / 255, blue: 56 / 255)
-    static let sidebarBottom = Color(red: 45 / 255, green: 43 / 255, blue: 39 / 255)
     static let previewSurface = Color(red: 33 / 255, green: 32 / 255, blue: 29 / 255)
 }
 

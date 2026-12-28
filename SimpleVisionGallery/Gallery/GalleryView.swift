@@ -1699,43 +1699,29 @@ struct GalleryMoveSheet: View {
     private var hasSharpSceneSelection: Bool {
         manager.selectedIndexes.contains { manager.mediaItem(at: $0)?.isSharpScene == true }
     }
-    private var hasFilesystemSelection: Bool {
-        manager.selectedIndexes.contains { manager.mediaItem(at: $0)?.filesystemRecord != nil }
-    }
 
-    private var recentDestinations: [GalleryAlbum] {
-        let recent = GalleryMoveHistory.shared.recentAlbums(from: manager.browsableAlbums, excluding: manager.selectedAlbum?.id)
-        return GalleryAlbumSearch.filter(recent.filter { !hasSharpSceneSelection || $0.filesystemAlbum != nil }, query: albumFilter)
-    }
-
-    private var destinationAlbums: [GalleryAlbum] {
-        let recentIDs = Set(recentDestinations.map(\.id))
-        let foldersOnly = hasSharpSceneSelection
-        let available = manager.browsableAlbums.filter {
-            $0.id != manager.selectedAlbum?.id && !GalleryRecycleBin.isRecycleBin($0)
-                && (!foldersOnly || $0.filesystemAlbum != nil)
-                && ($0.collection?.canPerform(.addContent) == true || $0.filesystemAlbum != nil)
-        }
-        return GalleryAlbumSearch.filter(available, query: albumFilter).filter { !recentIDs.contains($0.id) }
-    }
-
-    private func transferSelection(to album: GalleryAlbum?, newName: String? = nil) {
+    private func transferSelection(to destination: GalleryMoveDestination) {
         guard let sourceAlbum = manager.selectedAlbum, !manager.isRecycleBin(album: sourceAlbum),
               let items = try? manager.selectedMediaItems(), !items.isEmpty,
-              album?.filesystemAlbum != nil || !items.contains(where: \.isSharpScene) else { return }
+              destination.album?.filesystemAlbum != nil || !items.contains(where: \.isSharpScene) else { return }
         let copying = isCopying
         isPresented = false
-        if let album, album.filesystemAlbum == nil, !copying, items.allSatisfy({ $0.photosAsset != nil }) {
-            Task { await manager.moveSelection(to: album) }
-            return
+        if !copying, destination.album?.filesystemAlbum == nil {
+            let assets = items.compactMap(\.photosAsset)
+            if assets.count == items.count {
+                Task { await manager.movePhotos(assets, from: sourceAlbum, to: destination) }
+                return
+            }
         }
         Task {
             manager.isPerformingOperation = true
             defer { manager.isPerformingOperation = false }
             do {
                 let target: GalleryAlbum
-                if let album { target = album }
-                else { target = try await GalleryFilesystemTransfer.createPhotosAlbum(named: newName ?? "") }
+                switch destination {
+                case .existing(let album): target = album
+                case .create(let name): target = try await GalleryFilesystemTransfer.createPhotosAlbum(named: name)
+                }
                 for item in items {
                     if copying { try await GalleryFilesystemTransfer.copy(item: item, to: target, sourceAlbum: sourceAlbum) }
                     else { try await GalleryFilesystemTransfer.move(item: item, to: target, sourceAlbum: sourceAlbum) }
@@ -1750,7 +1736,7 @@ struct GalleryMoveSheet: View {
     }
 
     private func destinationButton(_ album: GalleryAlbum, accessibilityPrefix: String) -> some View {
-        Button { transferSelection(to: album) } label: {
+        Button { transferSelection(to: .existing(album)) } label: {
             HStack(spacing: 12) {
                 Image(systemName: album.sourceSymbol)
                     .font(.callout.weight(.semibold)).foregroundStyle(LensLabTheme.cyan).frame(width: 26)
@@ -1771,6 +1757,9 @@ struct GalleryMoveSheet: View {
     }
 
     var body: some View {
+        let foldersOnly = hasSharpSceneSelection
+        let destinations = GalleryMoveOptions(manager.browsableAlbums, excluding: manager.selectedAlbum?.id,
+                                              foldersOnly: foldersOnly, query: albumFilter, in: .grid)
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1784,32 +1773,31 @@ struct GalleryMoveSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Toggle("Copy, keep originals", isOn: $isCopying).toggleStyle(.switch)
-                    if hasSharpSceneSelection {
+                    if foldersOnly {
                         Text("SHARP scenes can only move or copy between filesystem galleries.").font(.caption).foregroundStyle(LensLabTheme.mutedInk)
                     }
                     if !isCopying && manager.selectedAlbum?.collection?.canPerform(.removeContent) == true {
                         Button("Remove from Album", systemImage: "rectangle.stack.badge.minus") {
+                            manager.removeSelectionFromAlbum()
                             isPresented = false
-                            Task { await manager.removeSelectionFromAlbum() }
                         }.buttonStyle(LensLabSecondaryButtonStyle()).disabled(manager.isPerformingOperation || manager.selectedCount == 0)
                         Text("Keep the originals in Photos without this album membership.").font(.caption).foregroundStyle(LensLabTheme.mutedInk)
                     }
                     GalleryAlbumSearchField(query: $albumFilter, accessibilityID: "gallery-move-album-search")
-                    if !recentDestinations.isEmpty {
+                    if !destinations.recent.isEmpty {
                         LensLabSection(title: "Recent Destinations", subtitle: nil) {
-                            LazyVStack(spacing: 8) { ForEach(recentDestinations) { destinationButton($0, accessibilityPrefix: "gallery-recent-destination-") } }
+                            LazyVStack(spacing: 8) { ForEach(destinations.recent) { destinationButton($0, accessibilityPrefix: "gallery-recent-destination-") } }
                                 .accessibilityIdentifier("gallery-recent-destination").accessibilityElement(children: .contain)
                         }
                     }
-                    if !hasSharpSceneSelection && manager.hasPhotoAccess {
+                    if !foldersOnly && manager.hasPhotoAccess {
                         LensLabSection(title: "New Photos Album", subtitle: nil) {
                             HStack(spacing: 10) {
                                 TextField("Album name", text: $newAlbumName).textFieldStyle(.roundedBorder)
                                 Button {
                                     let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
                                     guard !name.isEmpty else { return }
-                                    if isCopying || hasFilesystemSelection { transferSelection(to: nil, newName: name) }
-                                    else { isPresented = false; Task { await manager.moveSelectionToNewAlbum(named: name) } }
+                                    transferSelection(to: .create(name))
                                 } label: { Label(isCopying ? "Create & Copy" : "Create & Move", systemImage: "rectangle.stack.badge.plus") }
                                 .buttonStyle(LensLabPrimaryButtonStyle())
                                 .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || GalleryRecycleBin.isRecycleBinTitle(newAlbumName) || manager.isPerformingOperation)
@@ -1817,12 +1805,12 @@ struct GalleryMoveSheet: View {
                         }
                     }
                     LensLabSection(title: "Existing Destinations", subtitle: nil) {
-                        if destinationAlbums.isEmpty {
+                        if destinations.others.isEmpty {
                             Text(albumFilter.isEmpty ? "No other destinations are available." : "No destinations match that filter.")
                                 .font(.callout).foregroundStyle(LensLabTheme.mutedInk).frame(maxWidth: .infinity, alignment: .leading)
                         } else {
                             ScrollView(.vertical, showsIndicators: true) {
-                                LazyVStack(spacing: 8) { ForEach(destinationAlbums) { destinationButton($0, accessibilityPrefix: "gallery-move-destination-") } }
+                                LazyVStack(spacing: 8) { ForEach(destinations.others) { destinationButton($0, accessibilityPrefix: "gallery-move-destination-") } }
                             }.frame(maxHeight: 320)
                         }
                     }
@@ -1980,139 +1968,6 @@ private struct GalleryAssetBadge: View {
         .background(tint, in: Capsule())
     }
 }
-
-private struct GalleryDestructiveButtonStyle: ButtonStyle {
-    let tint: Color
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.callout.weight(.semibold))
-            .foregroundStyle(isEnabled ? tint : LensLabTheme.mutedInk)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(isEnabled ? 0.12 : 0.05))
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(tint.opacity(isEnabled ? 0.45 : 0.18), lineWidth: 1)
-            }
-            .opacity(isEnabled ? 1 : 0.62)
-            .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-#if DEBUG
-    struct GalleryLayoutDebugView: View {
-        private struct Sample: Identifiable {
-            let id: String
-            let title: String
-            let itemCount: Int
-            let tint: Color
-        }
-
-        private let samples = [
-            Sample(id: "city", title: "Misc", itemCount: 16, tint: LensLabTheme.orange),
-            Sample(id: "reframe", title: "Spatial Reframe RPA Demo Source", itemCount: 2, tint: LensLabTheme.blue),
-            Sample(
-                id: "proof", title: "Spatial Reframe Video — proof-source-3s — fd80a90d", itemCount: 0,
-                tint: LensLabTheme.cyan),
-            Sample(id: "vacation", title: "SVT Proxy — Vacation", itemCount: 3, tint: LensLabTheme.green),
-            Sample(id: "family", title: "SVT Proxy — Family", itemCount: 3, tint: LensLabTheme.red),
-            Sample(id: "screens", title: "SVT Proxy — Screenshots", itemCount: 2, tint: LensLabTheme.blue),
-            Sample(id: "duplicates", title: "SVT Proxy — Duplicates", itemCount: 2, tint: LensLabTheme.orange),
-        ]
-        @State private var albumVisibility: GalleryAlbumVisibility = .visible
-
-        var body: some View {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 14) {
-                    LensLabToolHeader(
-                        title: "Gallery Layout",
-                        subtitle: "Deterministic desktop fixture for card geometry and contrast checks.",
-                        icon: "square.grid.3x3",
-                        tint: LensLabTheme.cyan,
-                        status: "\(samples.count) fixtures"
-                    )
-
-                    HStack(spacing: 12) {
-                        Text("Album visibility")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(LensLabTheme.ink)
-
-                        GalleryVisibilityToggle(
-                            selection: $albumVisibility,
-                            visibleCount: samples.count,
-                            hiddenCount: 0
-                        )
-
-                        Spacer(minLength: 12)
-
-                        Button("Select") {}
-                            .buttonStyle(LensLabSecondaryButtonStyle())
-                        Button("Refresh") {}
-                            .buttonStyle(LensLabSecondaryButtonStyle())
-                    }
-                    .padding(14)
-                    .lensLabCard()
-
-                    LensLabSection(
-                        title: "Albums",
-                        subtitle: "Cards must remain inside their grid cells at every supported window width."
-                    ) {
-                        LazyVGrid(
-                            columns: [
-                                GridItem(.adaptive(minimum: 180, maximum: 250), spacing: 12, alignment: .top)
-                            ], spacing: 12
-                        ) {
-                            ForEach(Array(samples.enumerated()), id: \.element.id) { index, sample in
-                                GalleryAlbumCard(
-                                    id: sample.id,
-                                    title: sample.title,
-                                    sourceSymbol: "photo.on.rectangle.angled",
-                                    assetCount: sample.itemCount,
-                                    isSelectionMode: false,
-                                    isSelected: index == 1,
-                                    isHidden: false,
-                                    cover: {
-                                        GalleryLayoutDebugCover(index: index, tint: sample.tint)
-                                    },
-                                    action: {}
-                                )
-                                .frame(maxWidth: .infinity, alignment: .top)
-                            }
-                        }
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .top)
-            }
-            .accessibilityIdentifier("svt-gallery-layout-debug")
-        }
-    }
-
-    private struct GalleryLayoutDebugCover: View {
-        let index: Int
-        let tint: Color
-
-        var body: some View {
-            ZStack {
-                LinearGradient(
-                    colors: [tint.opacity(0.72), LensLabTheme.previewSurface.opacity(0.90)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-
-                Image(systemName: index.isMultiple(of: 3) ? "building.2.crop.circle" : "photo.stack")
-                    .font(.system(size: 34, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88))
-            }
-        }
-    }
-#endif
 
 #Preview {
     GalleryView(isPresented: .constant(true))

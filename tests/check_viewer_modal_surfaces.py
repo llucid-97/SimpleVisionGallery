@@ -94,8 +94,7 @@ import Foundation
 enum Surface { case live, blank, preview }
 enum Color { static let black = Surface.blank }
 func GalleryViewerMenuPreview(image: Int) -> Surface { .preview }
-typealias GalleryViewerMoveTarget = Int
-typealias GalleryViewerDeleteTarget = Int
+typealias GalleryViewerActionTarget = Int
 struct Sharing {
     var isPreparing = false
     var activityVisible = false

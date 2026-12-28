@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import Photos
 
 /// Stable album ranking: exact, prefix, substring, then a single typo edit.
 enum GalleryAlbumSearch {
@@ -97,5 +98,39 @@ enum GalleryAlbumSearch {
             }
         }
         return true
+    }
+}
+
+enum GalleryMoveDestination {
+    case existing(GalleryAlbum)
+    case create(String)
+
+    var album: GalleryAlbum? {
+        if case .existing(let album) = self { return album }
+        return nil
+    }
+}
+
+struct GalleryMoveOptions {
+    enum Location { case grid, viewer }
+
+    let recent: [GalleryAlbum]
+    let others: [GalleryAlbum]
+
+    init(_ albums: [GalleryAlbum], excluding sourceID: String?, foldersOnly: Bool, query: String, in location: Location) {
+        let eligible = albums.filter { album in
+            guard album.id != sourceID, !GalleryRecycleBin.isRecycleBin(album) else { return false }
+            // The grid can explain why a folder is disabled. The compact viewer omits it.
+            if let folder = album.filesystemAlbum { return folder.isAvailable || location == .grid }
+            return !foldersOnly && album.collection?.canPerform(.addContent) == true
+        }
+        if location == .grid || query.isEmpty {
+            let saved = GalleryMoveHistory.shared.recentAlbums(from: eligible, excluding: sourceID)
+            recent = GalleryAlbumSearch.filter(saved, query: query)
+        } else {
+            recent = []
+        }
+        let recentIDs = Set(recent.map(\.id))
+        others = GalleryAlbumSearch.filter(eligible.filter { !recentIDs.contains($0.id) }, query: query)
     }
 }
